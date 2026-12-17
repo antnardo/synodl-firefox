@@ -458,6 +458,54 @@ async function synoListShares(settings) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Pastille d'échecs                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Une bannière vit dans une page, donc elle meurt avec elle : fermer
+ * l'onglet ou changer de site emporte l'échec avant qu'il soit lu. Le
+ * compteur d'échecs non vus vit dans le stockage et s'affiche sur le bouton
+ * de la barre d'outils, qui, lui, reste là.
+ */
+const SYNO_BADGE_COLOR = "#b42318";
+
+async function synoBadgePaint(total) {
+    const action = browser.action || browser.browserAction;
+    if (!action) {
+        return;
+    }
+    await action.setBadgeBackgroundColor({ color: SYNO_BADGE_COLOR });
+    // Firefox seul expose setBadgeTextColor : absent ailleurs, on s'en passe.
+    if (action.setBadgeTextColor) {
+        await action.setBadgeTextColor({ color: "#ffffff" });
+    }
+    await action.setBadgeText({ text: total > 0 ? String(total) : "" });
+}
+
+/** Ajoute des échecs au compteur et rafraîchit la pastille. */
+async function synoBadgeBump(count) {
+    if (count <= 0) {
+        return;
+    }
+    const { failures } = await browser.storage.local.get({ failures: 0 });
+    const total = (Number(failures) || 0) + count;
+    await browser.storage.local.set({ failures: total });
+    await synoBadgePaint(total);
+}
+
+/** Remet le compteur à zéro : l'utilisateur est allé voir. */
+async function synoBadgeClear() {
+    await browser.storage.local.set({ failures: 0 });
+    await synoBadgePaint(0);
+}
+
+/** Réaffiche la pastille d'après le stockage, au réveil du script de fond. */
+async function synoBadgeRestore() {
+    const { failures } = await browser.storage.local.get({ failures: 0 });
+    await synoBadgePaint(Number(failures) || 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* Journal de diagnostic                                              */
 /* ------------------------------------------------------------------ */
 

@@ -330,3 +330,6 @@ document.getElementById("test").addEventListener("click", onTest);
 document.getElementById("load-shares").addEventListener("click", onLoadShares);
 restore();
 renderLog();
+// La page du journal est l'endroit où l'on vient lire les échecs : les y
+// afficher vaut les avoir vus.
+synoBadgeClear();

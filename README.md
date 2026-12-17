@@ -199,6 +199,7 @@ Extension settings (`about:addons` → SynoDL → Preferences):
 | Destinations | one path per line, e.g. `video/Films` |
 | Confirmation | in-page banner, system notification, or none |
 | Log | the last 300 sends, with the code DSM returned |
+| Failures | banner stays until dismissed, count badged on the toolbar |
 
 The **List shared folders** button queries File Station and offers the shares
 in one click. **Test connection** exercises the whole chain and reports the
@@ -241,8 +242,11 @@ it. Later logins no longer need a code.
 
 A banner slides in at the top right of the page the moment you click,
 showing a spinner while the request is in flight, then turning green on
-success or red with the reason DSM returned. It closes on its own — sooner on
-success than on failure — and immediately if you click it.
+success or red with the reason DSM returned. A success closes on its own
+after a few seconds. **A failure does not**: it stays until you dismiss it,
+by clicking the card or its cross. Nine seconds was long enough to miss, and
+a send believed to have gone through when it did not is the one thing this
+feedback exists to prevent.
 
 Its close cross does more than dismiss it: while the spinner is still turning,
 the cross **cancels the send**, aborting the request in flight and every link
@@ -297,6 +301,12 @@ elsewhere: give the extension a DSM account of its own.
 No credential is ever written to the log: not the password, not the account
 name. Links are kept, truncated past 180 characters.
 
+A banner lives in a page, so it dies with it: closing the tab or following a
+link takes the failure with it. The toolbar button therefore carries a red
+count of failures not yet seen, which survives both. Opening the popup or the
+settings page counts as having seen them and clears it. The popup also says
+how many there were, and points at the log for the detail.
+
 Where Firefox forbids script injection — `about:` tabs, the built-in PDF
 viewer, addons.mozilla.org — the banner cannot be drawn and the extension
 falls back to a system notification on its own. The **Confirmation** setting
@@ -334,6 +344,7 @@ local network.
 | Banner | `scripting.executeScript` into the active tab, shadow DOM |
 | Timeouts | `AbortSignal.timeout`, 15 s per API call, 120 s to create a task |
 | Log | a 300-entry ring buffer in `storage.local`, under `log` |
+| Failure count | `action.setBadgeText`, backed by `failures` in `storage.local` |
 | Cancelling | `AbortSignal.any`, driven by a `cancel` message from the banner |
 
 A few points that explain the code:
@@ -364,6 +375,13 @@ A few points that explain the code:
   which is what the injected function uses to name the send it wants stopped.
   Failures the extension gave up on still get reported; a cancel the user
   asked for stays silent.
+- The failure count is stored, not merely held in memory. An MV3 background
+  page is an event page: Firefox unloads it between sends, which would take a
+  counter kept in a variable with it. The badge is repainted from storage
+  whenever the page wakes.
+- A send the user cancelled is not counted as a failure, and raises no badge.
+  The check for it precedes the count, in the same place that already
+  suppresses the closing banner.
 - The banner lives in a shadow root, and the critical display properties of
   its host element are set inline with `!important` — otherwise a page rule
   targeting the host's id could hide it outright.

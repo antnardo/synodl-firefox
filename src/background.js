@@ -16,7 +16,14 @@ const URL_PATTERN =
     /\b((?:https?|ftps?|magnet|ed2k|thunder|flashget|qqdl):[^\s"'<>]+)/i;
 
 const BANNER_MS_OK = 3500;
-const BANNER_MS_ERROR = 9000;
+
+/**
+ * Zéro : une bannière d'échec ne se referme jamais seule. Neuf secondes
+ * suffisaient à la manquer, et un envoi qu'on croit parti alors qu'il a
+ * échoué est exactement ce que ce retour visuel doit empêcher. La croix et
+ * le clic la ferment.
+ */
+const BANNER_MS_ERROR = 0;
 
 let bannerSeq = 0;
 
@@ -375,6 +382,7 @@ async function sendUrls(urls, destination, tabId = null) {
         for (const url of urls) {
             await synoLogAdd({ url, destination, ok: false, message });
         }
+        await synoBadgeBump(urls.length);
         return urls.map((url) => ({ url, ok: false, message }));
     };
 
@@ -454,6 +462,7 @@ async function sendUrls(urls, destination, tabId = null) {
         return results;
     }
     if (failures.length > 0) {
+        await synoBadgeBump(failures.length);
         await announce(
             tabId,
             id,
@@ -540,3 +549,6 @@ browser.storage.onChanged.addListener((changes, area) => {
 browser.runtime.onInstalled.addListener(buildMenus);
 browser.runtime.onStartup.addListener(buildMenus);
 buildMenus();
+// Le script de fond est une page d'événements : Firefox la décharge entre
+// deux envois, et la pastille doit être repeinte à chaque réveil.
+synoBadgeRestore();

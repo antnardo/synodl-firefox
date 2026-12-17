@@ -34,6 +34,19 @@ async function restore() {
     if (!settings.host || !settings.username) {
         setStatus("SynoDL n'est pas encore configuré.", "ko");
         sendButton.disabled = true;
+        return;
+    }
+
+    // Ouvrir le popup vaut « j'ai vu » : on annonce les échecs en attente,
+    // puis on éteint la pastille.
+    const { failures } = await browser.storage.local.get({ failures: 0 });
+    if (failures > 0) {
+        setStatus(
+            `${failures} envoi(s) en échec depuis la dernière fois. ` +
+                "Le détail est dans le journal des réglages.",
+            "ko"
+        );
+        await synoBadgeClear();
     }
 }
 
