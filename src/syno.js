@@ -29,11 +29,20 @@ const SYNO_DEFAULTS = {
 };
 
 /**
- * Délai maximal d'une requête vers le NAS. Sans lui, un NAS éteint ou hors
- * réseau laisserait `fetch` attendre le délai de connexion de Firefox, soit
- * plus d'une minute sans le moindre retour.
+ * Délai des requêtes qui ne sortent pas du NAS : connexion, info, partages.
+ * Elles se jouent entre Firefox et DSM, et répondent en quelques dizaines de
+ * millisecondes. Les dépasser signifie vraiment que le NAS ne répond pas.
  */
-const SYNO_TIMEOUT_MS = 20000;
+const SYNO_TIMEOUT_MS = 15000;
+
+/**
+ * Délai de la création de tâche, beaucoup plus long, parce que Download
+ * Station ne répond qu'après avoir résolu le lien : en-têtes HTTP de la
+ * source pour un fichier, trackers et DHT pour un magnet. Cette attente ne
+ * dépend pas du NAS mais du site d'en face, et rien ne la borne de son côté.
+ * Un délai court la transforme en échec alors que la tâche part quand même.
+ */
+const SYNO_CREATE_TIMEOUT_MS = 120000;
 
 class SynoError extends Error {
     /**
@@ -127,16 +136,33 @@ async function synoLoadSettings() {
     return settings;
 }
 
-/** Traduit l'échec d'un `fetch` : interruption, délai dépassé, ou réseau. */
-function synoNetworkError(settings, err) {
+/**
+ * Traduit l'échec d'un `fetch` : interruption, délai dépassé, ou réseau.
+ *
+ * Le drapeau `transport` dit à l'appelant s'il faut renoncer aux liens
+ * suivants. Un NAS injoignable le mérite ; une création qui traîne, non,
+ * car la lenteur vient de la source du lien et la source suivante peut
+ * très bien répondre tout de suite.
+ */
+function synoNetworkError(settings, err, timeout = SYNO_TIMEOUT_MS) {
     const where = `${settings.host}:${settings.port}`;
     if (err.name === "AbortError") {
         return new SynoError("Envoi annulé.", null, true);
     }
+    if (err.name === "TimeoutError" && timeout === SYNO_CREATE_TIMEOUT_MS) {
+        return new SynoError(
+            "Download Station n'a pas répondu en " +
+                `${timeout / 1000} s. Le NAS met ce temps à résoudre un ` +
+                "lien dont la source ne répond pas. La tâche a pu être " +
+                "créée malgré cette erreur : vérifiez dans Download Station.",
+            null,
+            false
+        );
+    }
     if (err.name === "TimeoutError") {
         return new SynoError(
             `NAS injoignable : ${where} n'a pas répondu en ` +
-                `${SYNO_TIMEOUT_MS / 1000} s. Vérifiez qu'il est allumé ` +
+                `${timeout / 1000} s. Vérifiez qu'il est allumé ` +
                 "et que vous êtes sur son réseau.",
             null,
             true
@@ -152,18 +178,18 @@ function synoNetworkError(settings, err) {
 }
 
 /**
- * Une requête vers le NAS, bornée par SYNO_TIMEOUT_MS.
+ * Une requête vers le NAS, bornée par `timeout`.
  * `signal` permet en plus à l'appelant de l'interrompre.
  */
 async function synoRequest(
     settings,
     cgi,
     params,
-    { method = "POST", signal = null } = {}
+    { method = "POST", signal = null, timeout = SYNO_TIMEOUT_MS } = {}
 ) {
     const url = `${synoBaseUrl(settings)}/${cgi}`;
     const body = new URLSearchParams(params);
-    const signals = [AbortSignal.timeout(SYNO_TIMEOUT_MS)];
+    const signals = [AbortSignal.timeout(timeout)];
     if (signal) {
         signals.push(signal);
     }
@@ -184,7 +210,7 @@ async function synoRequest(
             });
         }
     } catch (err) {
-        throw synoNetworkError(settings, err);
+        throw synoNetworkError(settings, err, timeout);
     }
 
     if (!response.ok) {
@@ -316,7 +342,7 @@ async function synoCreateTask(settings, url, destination = "", signal = null) {
                 settings,
                 "DownloadStation/task.cgi",
                 params,
-                { signal }
+                { signal, timeout: SYNO_CREATE_TIMEOUT_MS }
             );
             if (json.success) {
                 return;
@@ -353,7 +379,10 @@ async function synoCreateTaskV2(settings, sid, url, destination, signal) {
         params.destination = JSON.stringify(destination);
     }
 
-    const json = await synoRequest(settings, "entry.cgi", params, { signal });
+    const json = await synoRequest(settings, "entry.cgi", params, {
+        signal,
+        timeout: SYNO_CREATE_TIMEOUT_MS,
+    });
     if (!json.success) {
         const code = json.error && json.error.code;
         throw new SynoError(describeError(code, ERRORS_TASK), code);

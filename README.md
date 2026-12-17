@@ -250,10 +250,26 @@ still queued behind it. Nothing further is reported, since you are the one who
 called it off. Once the banner has turned green or red the send is over, and
 the cross merely closes the card.
 
-A request that gets no answer gives up after 20 seconds rather than hanging,
-and the banner then names the address that stayed silent. When several links
-were queued, the first such failure stops the batch: the rest would only have
-timed out in turn.
+A request that gets no answer gives up rather than hanging, and the banner
+then says which side went quiet. Two deadlines apply, because two very
+different waits hide behind one spinner:
+
+| Request | Deadline | What exceeding it means |
+| --- | --- | --- |
+| Login, version, shared folders | 15 s | the NAS itself is not answering |
+| Creating a task | 120 s | Download Station is still resolving the link |
+
+Creating a task is slow for a reason that has nothing to do with the NAS:
+Download Station answers only once it has resolved the link, fetching the
+source's HTTP headers for a file, or reaching trackers and the DHT for a
+magnet. A source that drags out holds the answer back, and no deadline on the
+Synology side bounds that. Hence the wide allowance, and hence a plain message
+rather than one blaming the NAS. A task whose creation times out may well have
+been created anyway, since aborting the request does not stop the work already
+under way on the NAS, so the message says to check in Download Station.
+
+Only an unreachable NAS stops a batch of links. A slow creation does not: the
+next link's source may answer at once.
 
 ### The log
 
@@ -270,7 +286,8 @@ The DSM code is what separates failures that look identical on screen:
 | 107 | the session was taken over by another client signing in as the same account |
 | 401 | Download Station is at its maximum number of tasks |
 | 402, 403 | the destination is denied, or does not exist |
-| none, with a long duration | the request timed out before DSM answered |
+| none, around 15 s | the NAS itself did not answer |
+| none, around 120 s | Download Station could not resolve the link in time |
 
 The **conn.** column counts the DSM logins a single send needed. A zero is
 the normal case, the session being reused. Repeated ones mean the session
@@ -315,7 +332,7 @@ local network.
 | Fallback | `SYNO.DownloadStation2.Task` v2 when the v1 API is absent |
 | Folders | `SYNO.FileStation.List` v2 `list_share` |
 | Banner | `scripting.executeScript` into the active tab, shadow DOM |
-| Timeout | `AbortSignal.timeout`, 20 s per request |
+| Timeouts | `AbortSignal.timeout`, 15 s per API call, 120 s to create a task |
 | Log | a 300-entry ring buffer in `storage.local`, under `log` |
 | Cancelling | `AbortSignal.any`, driven by a `cancel` message from the banner |
 
@@ -334,10 +351,15 @@ A few points that explain the code:
   `https://192.168.1.20/*`, without the port.
 - An expired session (DSM codes 106, 107, 119) triggers a reconnection and one
   single retry.
-- Every request carries `AbortSignal.any([timeout, caller])`, so the 20-second
-  deadline and the banner's cancel cross abort it through the same path.
-  Without the deadline an unreachable NAS would leave `fetch` waiting on
-  Firefox's own connection timeout — over a minute with nothing on screen.
+- Every request carries `AbortSignal.any([timeout, caller])`, so the deadline
+  and the banner's cancel cross abort it through the same path. Without a
+  deadline an unreachable NAS would leave `fetch` waiting on Firefox's own
+  connection timeout — over a minute with nothing on screen.
+- The two deadlines are not a detail. One deadline for everything, set short
+  enough to catch a dead NAS, turns every slow-to-resolve link into a reported
+  failure, which is exactly the false alarm this split removes. The login
+  doubles as the reachability probe: it talks only to DSM, so when it answers,
+  the NAS is demonstrably there and a later wait belongs to the link.
 - The banner's cross reaches the background script by `runtime.sendMessage`,
   which is what the injected function uses to name the send it wants stopped.
   Failures the extension gave up on still get reported; a cancel the user
@@ -381,7 +403,10 @@ done
 
 - **NAS unreachable** — certificate not trusted (step 0), wrong address or
   port, or you are not on the local network. A NAS that is powered down or off
-  the network produces the same message after the 20-second timeout.
+  the network produces the same message after the 15-second deadline.
+- **Download Station did not answer in 120 s** — not a NAS problem. The link's
+  source is not responding, so Download Station cannot resolve it. Check in
+  Download Station before sending again: the task is often there already.
 - **Wrong username or password** — incorrect DSM account.
 - **Two-factor authentication required** — enter a 2FA code once in the
   settings.
