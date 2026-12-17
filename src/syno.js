@@ -199,6 +199,17 @@ async function synoRequest(
 
 let synoSession = null;
 
+/**
+ * Nombre de connexions DSM ouvertes depuis le chargement du script. Un envoi
+ * qui en consomme une a trouvé sa session caduque : c'est la signature d'une
+ * session reprise par un autre client (code 107), que le journal rapporte.
+ */
+let synoLoginCount = 0;
+
+function synoLoginsSoFar() {
+    return synoLoginCount;
+}
+
 function synoSessionKey(settings) {
     return `${synoBaseUrl(settings)}|${settings.username}`;
 }
@@ -239,6 +250,7 @@ async function synoLogin(settings, otpCode = "", signal = null) {
         const code = json.error && json.error.code;
         throw new SynoError(describeError(code, ERRORS_AUTH), code);
     }
+    synoLoginCount += 1;
     return { sid: json.data.sid, deviceId: json.data.did || "" };
 }
 
@@ -414,4 +426,74 @@ async function synoListShares(settings) {
             share.path.replace(/^\//, "")
         );
     });
+}
+
+/* ------------------------------------------------------------------ */
+/* Journal de diagnostic                                              */
+/* ------------------------------------------------------------------ */
+
+/** Nombre d'entrées conservées. Au-delà, les plus anciennes tombent. */
+const SYNO_LOG_MAX = 300;
+
+/** Un lien peut être très long (magnet) : on n'en garde que de quoi le situer. */
+const SYNO_LOG_URL_MAX = 180;
+
+/**
+ * Ajoute une entrée au journal.
+ *
+ * Le journal sert à distinguer des échecs qui se ressemblent à l'écran :
+ * le code DSM, la durée et le nombre de connexions ouvertes séparent une
+ * session reprise par un autre client d'une limite de tâches ou d'un réseau
+ * qui lâche. Aucun identifiant n'y entre.
+ */
+async function synoLogAdd(entry) {
+    const { log } = await browser.storage.local.get({ log: [] });
+    const entries = Array.isArray(log) ? log : [];
+    entries.push({
+        t: Date.now(),
+        url: String(entry.url || "").slice(0, SYNO_LOG_URL_MAX),
+        destination: entry.destination || "",
+        ok: Boolean(entry.ok),
+        ms: Math.round(entry.ms || 0),
+        code: entry.code === undefined ? null : entry.code,
+        message: entry.message || "",
+        logins: entry.logins || 0,
+    });
+    await browser.storage.local.set({
+        log: entries.slice(-SYNO_LOG_MAX),
+    });
+}
+
+/** Entrées du journal, de la plus récente à la plus ancienne. */
+async function synoLogRead() {
+    const { log } = await browser.storage.local.get({ log: [] });
+    return (Array.isArray(log) ? log : []).slice().reverse();
+}
+
+async function synoLogClear() {
+    await browser.storage.local.set({ log: [] });
+}
+
+/** Le journal en texte, pour le presse-papiers. */
+function synoLogAsText(entries, settings) {
+    const lignes = [
+        `SynoDL ${browser.runtime.getManifest().version} — journal`,
+        `NAS : ${settings.protocol}://${settings.host}:${settings.port}`,
+        `${entries.length} entrée(s), de la plus récente à la plus ancienne`,
+        "",
+    ];
+    for (const e of entries) {
+        const quand = new Date(e.t).toISOString();
+        const issue = e.ok ? "OK " : "ÉCHEC";
+        const code = e.code === null ? "-" : `DSM ${e.code}`;
+        lignes.push(
+            `${quand}  ${issue}  ${String(e.ms).padStart(6)} ms  ${code}` +
+                `  connexions:${e.logins}  → ${e.destination || "(défaut)"}`
+        );
+        lignes.push(`    ${e.url}`);
+        if (e.message) {
+            lignes.push(`    ${e.message}`);
+        }
+    }
+    return lignes.join("\n");
 }

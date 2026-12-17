@@ -87,6 +87,22 @@
         <button id="test" type="button">Tester la connexion</button>
       </div>
       <div class="status" id="status"></div>
+
+      <h2>Journal</h2>
+      <p class="hint">
+        Les derniers envois, le plus récent en premier, avec leur durée et le
+        code renvoyé par DSM. Un code 107 sur plusieurs lignes signale une
+        session reprise par un autre client ; un 401 que Download Station a
+        atteint son nombre maximum de tâches. La colonne « conn. » compte les
+        reconnexions qu'il a fallu pour cet envoi.
+      </p>
+      <div class="buttons">
+        <button id="log-refresh" type="button">Rafraîchir</button>
+        <button id="log-copy" type="button">Copier</button>
+        <button id="log-clear" type="button">Vider</button>
+      </div>
+      <div class="logbox" id="log"></div>
+      <div class="status" id="log-status"></div>
     </div>
 
     <script src="syno.js"></script>

@@ -372,6 +372,9 @@ async function sendUrls(urls, destination, tabId = null) {
 
     const fail = async (message) => {
         await announce(tabId, id, "error", "SynoDL", message, errorBanner);
+        for (const url of urls) {
+            await synoLogAdd({ url, destination, ok: false, message });
+        }
         return urls.map((url) => ({ url, ok: false, message }));
     };
 
@@ -413,11 +416,26 @@ async function sendUrls(urls, destination, tabId = null) {
             results.push({ url, ok: false, message: "Envoi annulé." });
             continue;
         }
+        // Chaque tentative est journalisée, réussie ou non : c'est la
+        // comparaison des deux qui situe une panne intermittente.
+        const debut = Date.now();
+        const connexionsAvant = synoLoginsSoFar();
+        const trace = (ok, err) => ({
+            url,
+            destination,
+            ok,
+            ms: Date.now() - debut,
+            code: err ? err.code : null,
+            message: err ? err.message : "",
+            logins: synoLoginsSoFar() - connexionsAvant,
+        });
         try {
             await synoCreateTask(settings, url, destination, controller.signal);
             results.push({ url, ok: true, message: "" });
+            await synoLogAdd(trace(true, null));
         } catch (err) {
             results.push({ url, ok: false, message: err.message });
+            await synoLogAdd(trace(false, err));
             // NAS injoignable : les URL suivantes échoueraient de la même
             // façon, chacune sur son propre délai. On s'arrête là.
             if (err.transport) {

@@ -22,6 +22,8 @@ const fields = {
 const statusBox = document.getElementById("status");
 const deviceState = document.getElementById("device-state");
 const sharesBox = document.getElementById("shares");
+const logBox = document.getElementById("log");
+const logStatus = document.getElementById("log-status");
 
 function setStatus(message, kind = "") {
     statusBox.textContent = message;
@@ -208,7 +210,123 @@ async function onLoadShares() {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Journal                                                            */
+/* ------------------------------------------------------------------ */
+
+const COLONNES = ["Heure", "Résultat", "Durée", "Code", "Conn.", "Destination", "Lien"];
+
+/** Heure locale à la seconde : le jour n'apparaît que s'il change. */
+function heureCourte(t, precedent) {
+    const d = new Date(t);
+    const heure = d.toLocaleTimeString("fr-FR", { hour12: false });
+    const memeJour =
+        precedent && new Date(precedent).toDateString() === d.toDateString();
+    return memeJour ? heure : `${d.toLocaleDateString("fr-FR")} ${heure}`;
+}
+
+function cellule(ligne, texte, classe = "") {
+    const td = document.createElement("td");
+    td.textContent = texte;
+    if (classe) {
+        td.className = classe;
+    }
+    ligne.appendChild(td);
+    return td;
+}
+
+async function renderLog() {
+    const entries = await synoLogRead();
+    logBox.textContent = "";
+
+    if (entries.length === 0) {
+        const vide = document.createElement("p");
+        vide.className = "empty";
+        vide.textContent =
+            "Aucun envoi enregistré. Le journal se remplit au fur et à " +
+            "mesure des envois.";
+        logBox.appendChild(vide);
+        return;
+    }
+
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const entete = document.createElement("tr");
+    for (const titre of COLONNES) {
+        const th = document.createElement("th");
+        th.textContent = titre;
+        entete.appendChild(th);
+    }
+    thead.appendChild(entete);
+
+    const tbody = document.createElement("tbody");
+    let precedent = null;
+    for (const e of entries) {
+        const ligne = document.createElement("tr");
+        ligne.className = e.ok ? "ok" : "ko";
+        cellule(ligne, heureCourte(e.t, precedent), "when");
+        cellule(ligne, e.ok ? "OK" : "échec", "issue");
+        cellule(ligne, `${e.ms} ms`, "num");
+        cellule(ligne, e.code === null ? "" : String(e.code), "num");
+        cellule(ligne, e.logins ? String(e.logins) : "", "num");
+        cellule(ligne, e.destination || "(défaut)");
+        const lien = cellule(ligne, e.url, "link");
+        if (e.message) {
+            lien.title = e.message;
+            const detail = document.createElement("div");
+            detail.textContent = e.message;
+            lien.appendChild(detail);
+        }
+        tbody.appendChild(ligne);
+        precedent = e.t;
+    }
+
+    table.append(thead, tbody);
+    logBox.appendChild(table);
+}
+
+function setLogStatus(message, kind = "") {
+    logStatus.textContent = message;
+    logStatus.className = `status ${kind}`;
+}
+
+async function onLogCopy() {
+    const entries = await synoLogRead();
+    if (entries.length === 0) {
+        setLogStatus("Rien à copier.", "ko");
+        return;
+    }
+    const settings = await synoLoadSettings();
+    try {
+        await navigator.clipboard.writeText(synoLogAsText(entries, settings));
+        setLogStatus(`${entries.length} entrée(s) copiée(s).`, "ok");
+    } catch (err) {
+        setLogStatus(`Copie refusée par Firefox : ${err.message}`, "ko");
+    }
+}
+
+async function onLogClear() {
+    await synoLogClear();
+    await renderLog();
+    setLogStatus("Journal vidé.", "ok");
+}
+
+document.getElementById("log-refresh").addEventListener("click", async () => {
+    await renderLog();
+    setLogStatus("");
+});
+document.getElementById("log-copy").addEventListener("click", onLogCopy);
+document.getElementById("log-clear").addEventListener("click", onLogClear);
+
+// La page reste ouverte pendant les envois : le journal se met à jour seul.
+browser.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.log) {
+        renderLog();
+    }
+});
+
 document.getElementById("save").addEventListener("click", onSave);
 document.getElementById("test").addEventListener("click", onTest);
 document.getElementById("load-shares").addEventListener("click", onLoadShares);
 restore();
+renderLog();

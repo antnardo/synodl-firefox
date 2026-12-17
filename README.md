@@ -198,6 +198,7 @@ Extension settings (`about:addons` → SynoDL → Preferences):
 | 2FA code | only if the account requires it, once |
 | Destinations | one path per line, e.g. `video/Films` |
 | Confirmation | in-page banner, system notification, or none |
+| Log | the last 300 sends, with the code DSM returned |
 
 The **List shared folders** button queries File Station and offers the shares
 in one click. **Test connection** exercises the whole chain and reports the
@@ -254,6 +255,31 @@ and the banner then names the address that stayed silent. When several links
 were queued, the first such failure stops the batch: the rest would only have
 timed out in turn.
 
+### The log
+
+The banner is gone in seconds, which is no help when the failures are
+intermittent. The settings page therefore keeps the last 300 sends, newest
+first, each with the time, how long it took, the destination, the link, and
+the code DSM returned. **Copy** puts the whole thing on the clipboard as
+text, and **Clear** empties it.
+
+The DSM code is what separates failures that look identical on screen:
+
+| Code | What it means |
+| --- | --- |
+| 107 | the session was taken over by another client signing in as the same account |
+| 401 | Download Station is at its maximum number of tasks |
+| 402, 403 | the destination is denied, or does not exist |
+| none, with a long duration | the request timed out before DSM answered |
+
+The **conn.** column counts the DSM logins a single send needed. A zero is
+the normal case, the session being reused. Repeated ones mean the session
+keeps being invalidated, which points at the same account being used
+elsewhere: give the extension a DSM account of its own.
+
+No credential is ever written to the log: not the password, not the account
+name. Links are kept, truncated past 180 characters.
+
 Where Firefox forbids script injection — `about:` tabs, the built-in PDF
 viewer, addons.mozilla.org — the banner cannot be drawn and the extension
 falls back to a system notification on its own. The **Confirmation** setting
@@ -290,6 +316,7 @@ local network.
 | Folders | `SYNO.FileStation.List` v2 `list_share` |
 | Banner | `scripting.executeScript` into the active tab, shadow DOM |
 | Timeout | `AbortSignal.timeout`, 20 s per request |
+| Log | a 300-entry ring buffer in `storage.local`, under `log` |
 | Cancelling | `AbortSignal.any`, driven by a `cancel` message from the banner |
 
 A few points that explain the code:
@@ -334,7 +361,7 @@ synodl/
 └── src/
     ├── syno.js           DSM API client (auth, tasks, shares)
     ├── background.js     Context menu, sending, notifications
-    ├── options.html/.js  Settings
+    ├── options.html/.js  Settings and log
     ├── popup.html/.js    Manual sending from the toolbar
     └── style.css         Light and dark themes
 ```
