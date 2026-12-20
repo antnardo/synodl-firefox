@@ -249,6 +249,14 @@ let synoSession = null;
 let synoLoginFlight = null;
 
 /**
+ * Génération des identifiants. Changer de compte ou de mot de passe
+ * l'incrémente : une connexion déjà en vol, ouverte avec les anciens, ne
+ * doit pas voir son SID enregistré sous la nouvelle. La clé de session ne
+ * peut pas servir à cela, elle ne contient pas le mot de passe.
+ */
+let synoSessionGen = 0;
+
+/**
  * Nombre de connexions DSM ouvertes depuis le chargement du script. Un envoi
  * qui en consomme une a trouvé sa session caduque : c'est la signature d'une
  * session reprise par un autre client (code 107), que le journal rapporte.
@@ -348,12 +356,20 @@ async function synoGetSid(
         }
     }
 
+    const generation = synoSessionGen;
     const { sid, deviceId } = await synoLoginShared(
         settings,
         key,
         signal,
         onRetry
     );
+    if (generation !== synoSessionGen) {
+        throw new SynoError(
+            "Les réglages ont changé pendant la connexion. Réessayez.",
+            null,
+            true
+        );
+    }
     if (deviceId && deviceId !== settings.deviceId) {
         await browser.storage.local.set({ deviceId });
     }
@@ -445,9 +461,14 @@ async function synoSessionSave(session) {
     }
 }
 
+/**
+ * Le SID en cache est périmé — DSM l'a refusé. Une connexion déjà en vol
+ * reste bonne à partager : elle rendra un SID neuf de toute façon. L'effacer
+ * ferait rouvrir une connexion à chacun des envois qui viennent d'essuyer le
+ * même refus, là où une seule suffit.
+ */
 async function synoResetSession() {
     synoSession = null;
-    synoLoginFlight = null;
     if (!browser.storage.session) {
         return;
     }
@@ -456,6 +477,13 @@ async function synoResetSession() {
     } catch (ignore) {
         // Rien à faire : la copie en mémoire est déjà effacée.
     }
+}
+
+/** Les identifiants ont changé : même une connexion en vol ne vaut plus. */
+async function synoDropSession() {
+    synoSessionGen += 1;
+    synoLoginFlight = null;
+    await synoResetSession();
 }
 
 /**

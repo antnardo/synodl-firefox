@@ -661,7 +661,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     }
     const credentialKeys = ["protocol", "host", "port", "username", "password"];
     if (credentialKeys.some((key) => key in changes)) {
-        synoResetSession();
+        synoDropSession();
     }
 });
 

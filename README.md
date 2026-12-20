@@ -284,11 +284,14 @@ fifteen seconds whatever happens next. A NAS that really is switched off
 takes forty-five seconds to be called that, and the banner's cross stops the
 wait at any point.
 
-Do not expect too much of the retry. On the incident that prompted it the NAS
-stayed saturated for about three quarters of a minute, longer than any
-deadline worth imposing on someone waiting, and no automatic replay would
-have rescued that send. The retry covers brief stalls; the failure list below
-is what covers the long ones.
+Do not expect too much of the retry. On the incident that prompted it, three
+quarters of a minute passed between the attempt that gave up and the one that
+worked — longer than any deadline worth imposing on someone waiting — so the
+replay might well not have been enough there. Why that NAS went quiet is not
+established: it was heavily loaded, but it was just as loaded while other
+sends were going through, and one login started seconds after another
+answered in under ten. The replay is cheap insurance against a brief stall,
+not a guarantee. The failure list below is what covers the rest.
 
 Creating a task is slow for a reason that has nothing to do with the NAS:
 Download Station answers only once it has resolved the link, fetching the
