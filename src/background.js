@@ -404,6 +404,7 @@ async function sendUrls(urls, destination, tabId = null) {
     // aussitôt : les URL non traitées ressortent « Envoi annulé ».
     const controller = new AbortController();
     pendingSends.set(id, controller);
+    heartbeatSync();
     const results = [];
     for (const url of urls) {
         if (controller.signal.aborted) {
@@ -519,6 +520,7 @@ async function sendUrls(urls, destination, tabId = null) {
         }
     }
     pendingSends.delete(id);
+    heartbeatSync();
 
     // `delete` rend true si l'identifiant y était : l'envoi a été annulé
     // depuis la croix, et non abandonné faute de réponse du NAS.
@@ -594,6 +596,34 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
  * doit pas envoyer deux fois le même lien.
  */
 const retrying = new Set();
+
+/**
+ * Battement qui tient la page d'événements éveillée pendant un envoi.
+ *
+ * Firefox décharge cette page après une trentaine de secondes sans rien à
+ * faire, or une création de tâche a droit à 120 s, le temps que Download
+ * Station résolve le lien. Mesuré dans un Firefox sans interface : une
+ * création de 10 s aboutit, une de 45 s voit la page déchargée, et l'envoi
+ * disparaît sans ligne au journal ni dans la liste — exactement le cas que
+ * ce long délai existe pour couvrir.
+ *
+ * Un appel d'API d'extension remet le compteur d'inactivité à zéro. On en
+ * passe un régulièrement tant qu'un envoi est en vol, et rien le reste du
+ * temps : la page se rendort dès que le dernier envoi est fini.
+ */
+const HEARTBEAT_MS = 20000;
+let heartbeatTimer = null;
+
+function heartbeatSync() {
+    if (pendingSends.size > 0 && heartbeatTimer === null) {
+        heartbeatTimer = setInterval(() => {
+            browser.runtime.getPlatformInfo().catch(() => {});
+        }, HEARTBEAT_MS);
+    } else if (pendingSends.size === 0 && heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+    }
+}
 
 /**
  * Rejoue un envoi de la liste des échecs. Le travail se fait ici, dans le

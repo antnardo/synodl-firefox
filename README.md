@@ -335,6 +335,18 @@ send that succeeded with a 1 there is one the retry rescued; without the
 column those slow spells would heal invisibly and their cause would stay
 unknown.
 
+#### Staying awake
+
+The background page is an *event page*: Firefox unloads it after about thirty
+seconds with nothing to do. A task creation is allowed 120 seconds, because
+Download Station answers only once it has resolved the link. Those two facts
+collide, and measurement settled it — a 45-second send, popup closed, was
+simply lost. While any send is in flight the extension therefore calls a
+cheap extension API every 20 seconds, which resets the idle timer; the moment
+the last send finishes it stops, and the page is free to sleep.
+
+#### Why those columns should read zero
+
 Both columns should normally read zero, because the session is kept. That is
 less obvious than it sounds: the background page is an *event page*, which
 Firefox unloads after about thirty seconds of inactivity, taking any variable
@@ -410,6 +422,7 @@ local network.
 | Timeouts | `AbortSignal.timeout`, 15 s per API call, 120 s to create |
 | Login retry | one replay on timeout, 30 s, counted in `retries` |
 | Session | SID in `storage.session`, shared in-flight login |
+| Staying awake | `runtime.getPlatformInfo` every 20 s during a send |
 | Log | a 300-entry ring buffer in `storage.local`, under `log` |
 | Failure list | 50 entries under `pending`, counted on `action.setBadgeText` |
 | Cancelling | `AbortSignal.any`, driven by a `cancel` message from the banner |
@@ -534,11 +547,15 @@ means repeatedly failing to sign in, and DSM blocks an address that does
 that. The chain it changes — login, retry, session reuse — is therefore
 covered by tests and not by a DS920+.
 
-One known limit, unverified either way. The background page is an event page,
-and creating a task is allowed 120 seconds; whether Firefox keeps the page
-alive for a send that long with the popup closed has not been established. If
-it does not, that send would vanish without reaching the log or the failure
-list.
+That gap was closed for the one thing that could not be settled by argument.
+A headless Firefox driven over WebDriver BiDi, with a local server standing
+in for DSM and told how long to stall, was used to watch what happens to a
+long send once the popup is closed. A create answering after 10 s came
+through; one answering after 45 s did not — the background page had been
+unloaded, and the send was gone with no line in the log, nothing in the
+failure list, and a banner left spinning. Exactly the case the 120-second
+allowance exists for. With the heartbeat below, the same 45-second create
+completes, and so does one of 100 seconds.
 
 ---
 
