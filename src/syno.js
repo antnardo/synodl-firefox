@@ -49,12 +49,17 @@ class SynoError extends Error {
      * `transport` marque un échec survenu avant toute réponse de DSM — NAS
      * injoignable, délai dépassé, envoi annulé. Réessayer une autre URL de
      * la même série ne servirait alors à rien.
+     *
+     * `timedOut` isole le seul de ces cas qui mérite d'être rejoué : le
+     * silence. Un mot de passe refusé ou un envoi annulé ne se retentent
+     * pas, et une erreur réseau immédiate ne gagnerait rien à l'être.
      */
-    constructor(message, code = null, transport = false) {
+    constructor(message, code = null, transport = false, timedOut = false) {
         super(message);
         this.name = "SynoError";
         this.code = code;
         this.transport = transport;
+        this.timedOut = timedOut;
     }
 }
 
@@ -156,15 +161,17 @@ function synoNetworkError(settings, err, timeout = SYNO_TIMEOUT_MS) {
                 "lien dont la source ne répond pas. La tâche a pu être " +
                 "créée malgré cette erreur : vérifiez dans Download Station.",
             null,
-            false
+            false,
+            true
         );
     }
     if (err.name === "TimeoutError") {
+        // Ne rien affirmer : un NAS allumé et joignable peut très bien
+        // mettre plus que cela à répondre quand il est occupé.
         return new SynoError(
-            `NAS injoignable : ${where} n'a pas répondu en ` +
-                `${timeout / 1000} s. Vérifiez qu'il est allumé ` +
-                "et que vous êtes sur son réseau.",
+            `Pas de réponse de ${where} en ${timeout / 1000} s.`,
             null,
+            true,
             true
         );
     }
@@ -232,8 +239,19 @@ let synoSession = null;
  */
 let synoLoginCount = 0;
 
+/**
+ * Nombre de connexions rejouées après expiration. Sans ce compteur, une
+ * reprise réussie ne laisserait aucune trace et ces lenteurs deviendraient
+ * invisibles alors que leur cause reste inconnue.
+ */
+let synoLoginRetries = 0;
+
 function synoLoginsSoFar() {
     return synoLoginCount;
+}
+
+function synoRetriesSoFar() {
+    return synoLoginRetries;
 }
 
 function synoSessionKey(settings) {
@@ -280,13 +298,30 @@ async function synoLogin(settings, otpCode = "", signal = null) {
     return { sid: json.data.sid, deviceId: json.data.did || "" };
 }
 
-async function synoGetSid(settings, force = false, signal = null) {
+/**
+ * Rend un SID, en ouvrant une session si besoin.
+ *
+ * Une connexion expirée est rejouée une fois. C'est sans risque : cette
+ * étape ne crée aucune tâche, elle ne fait qu'obtenir un SID, donc une
+ * seconde tentative ne peut pas produire de doublon. Les autres échecs —
+ * mot de passe refusé, 2FA, compte bloqué, annulation — sont définitifs et
+ * remontent tels quels.
+ *
+ * `onRetry` prévient l'appelant au moment de rejouer, pour qu'il puisse le
+ * dire à l'écran : sans cela, la reprise ne ferait que doubler le silence.
+ */
+async function synoGetSid(
+    settings,
+    force = false,
+    signal = null,
+    onRetry = null
+) {
     const key = synoSessionKey(settings);
     if (!force && synoSession && synoSession.key === key) {
         return synoSession.sid;
     }
 
-    const { sid, deviceId } = await synoLogin(settings, "", signal);
+    const { sid, deviceId } = await synoLoginTwice(settings, signal, onRetry);
     if (deviceId && deviceId !== settings.deviceId) {
         await browser.storage.local.set({ deviceId });
     }
@@ -294,12 +329,57 @@ async function synoGetSid(settings, force = false, signal = null) {
     return sid;
 }
 
+/** Une connexion, puis une seconde si la première est restée sans réponse. */
+async function synoLoginTwice(settings, signal, onRetry) {
+    try {
+        return await synoLogin(settings, "", signal);
+    } catch (err) {
+        if (!err.timedOut) {
+            throw err;
+        }
+        // Annulée entre les deux : ne pas repartir pour un tour.
+        if (signal && signal.aborted) {
+            throw new SynoError("Envoi annulé.", null, true);
+        }
+        synoLoginRetries += 1;
+        if (onRetry) {
+            try {
+                onRetry();
+            } catch (ignore) {
+                // Prévenir l'écran ne doit jamais faire échouer l'envoi.
+            }
+        }
+        try {
+            return await synoLogin(settings, "", signal);
+        } catch (second) {
+            if (!second.timedOut) {
+                throw second;
+            }
+            const where = `${settings.host}:${settings.port}`;
+            throw new SynoError(
+                `Pas de réponse de ${where} à la connexion, deux essais ` +
+                    `en ${(2 * SYNO_TIMEOUT_MS) / 1000} s. Le NAS peut ` +
+                    "être éteint, hors du réseau, ou trop occupé pour " +
+                    "répondre.",
+                null,
+                true,
+                true
+            );
+        }
+    }
+}
+
 function synoResetSession() {
     synoSession = null;
 }
 
-async function synoWithSession(settings, callback, signal = null) {
-    const sid = await synoGetSid(settings, false, signal);
+async function synoWithSession(
+    settings,
+    callback,
+    signal = null,
+    onRetry = null
+) {
+    const sid = await synoGetSid(settings, false, signal, onRetry);
     try {
         return await callback(sid);
     } catch (err) {
@@ -307,7 +387,7 @@ async function synoWithSession(settings, callback, signal = null) {
             throw err;
         }
         synoResetSession();
-        return callback(await synoGetSid(settings, true, signal));
+        return callback(await synoGetSid(settings, true, signal, onRetry));
     }
 }
 
@@ -321,9 +401,17 @@ async function synoWithSession(settings, callback, signal = null) {
  * `url` accepte http(s), ftp, magnet, ed2k… `destination` est un chemin
  * relatif à la racine des partages, sans slash initial (ex. `video/Films`).
  * Vide = destination par défaut de Download Station. Interrompre `signal`
- * abandonne l'envoi, quelle que soit l'étape en cours.
+ * abandonne l'envoi, quelle que soit l'étape en cours. `onRetry` est appelé
+ * si la connexion doit être rejouée ; la création, elle, n'est jamais
+ * rejouée, puisqu'un second essai créerait un doublon.
  */
-async function synoCreateTask(settings, url, destination = "", signal = null) {
+async function synoCreateTask(
+    settings,
+    url,
+    destination = "",
+    signal = null,
+    onRetry = null
+) {
     return synoWithSession(
         settings,
         async (sid) => {
@@ -356,7 +444,8 @@ async function synoCreateTask(settings, url, destination = "", signal = null) {
             }
             throw new SynoError(describeError(code, ERRORS_TASK), code);
         },
-        signal
+        signal,
+        onRetry
     );
 }
 
@@ -463,11 +552,95 @@ async function synoListShares(settings) {
 
 /**
  * Une bannière vit dans une page, donc elle meurt avec elle : fermer
- * l'onglet ou changer de site emporte l'échec avant qu'il soit lu. Le
- * compteur d'échecs non vus vit dans le stockage et s'affiche sur le bouton
- * de la barre d'outils, qui, lui, reste là.
+ * l'onglet ou changer de site emporte l'échec avant qu'il soit lu. Les
+ * échecs en attente vivent dans le stockage, se listent dans le popup et se
+ * comptent sur le bouton de la barre d'outils, qui, lui, reste là.
  */
 const SYNO_BADGE_COLOR = "#b42318";
+
+/** Nom de fichier lisible, quel que soit le schéma. */
+function synoShortLabel(url) {
+    if (url.startsWith("magnet:")) {
+        const name = new URLSearchParams(url.slice(url.indexOf("?") + 1)).get(
+            "dn"
+        );
+        return name || "lien magnet";
+    }
+    try {
+        const path = new URL(url).pathname;
+        const last = decodeURIComponent(
+            path.split("/").filter(Boolean).pop() || ""
+        );
+        return last || url;
+    } catch (err) {
+        return url;
+    }
+}
+
+/** Échecs retenus pour être retentés. Au-delà, les plus anciens tombent. */
+const SYNO_PENDING_MAX = 50;
+
+/**
+ * Identité d'un échec : le lien et sa destination. Deux échecs du même
+ * envoi mettent la même ligne à jour au lieu d'en empiler deux.
+ */
+function synoPendingKey(url, destination) {
+    return `${url}\u0000${destination || ""}`;
+}
+
+async function synoPendingRead() {
+    const { pending } = await browser.storage.local.get({ pending: [] });
+    return Array.isArray(pending) ? pending : [];
+}
+
+/**
+ * Inscrit un échec, ou met à jour le sien s'il existe déjà.
+ *
+ * Le lien est gardé entier, contrairement au journal qui le tronque : on
+ * retentera depuis cette liste, et un magnet tronqué ne vaut rien.
+ */
+async function synoPendingAdd(entry) {
+    const pending = await synoPendingRead();
+    const cle = synoPendingKey(entry.url, entry.destination);
+    const ligne = {
+        t: Date.now(),
+        url: entry.url,
+        destination: entry.destination || "",
+        message: entry.message || "",
+        code: entry.code === undefined ? null : entry.code,
+        // Une création expirée a pu aboutir côté NAS : le redire avant de
+        // retenter évite un doublon de téléchargement.
+        maybeCreated: Boolean(entry.maybeCreated),
+    };
+    const index = pending.findIndex(
+        (e) => synoPendingKey(e.url, e.destination) === cle
+    );
+    if (index >= 0) {
+        pending[index] = ligne;
+    } else {
+        pending.push(ligne);
+    }
+    await browser.storage.local.set({
+        pending: pending.slice(-SYNO_PENDING_MAX),
+    });
+}
+
+/** Retire un échec : retenté avec succès, ou écarté à la main. */
+async function synoPendingRemove(url, destination) {
+    const pending = await synoPendingRead();
+    const cle = synoPendingKey(url, destination);
+    const reste = pending.filter(
+        (e) => synoPendingKey(e.url, e.destination) !== cle
+    );
+    if (reste.length !== pending.length) {
+        await browser.storage.local.set({ pending: reste });
+    }
+    return reste.length !== pending.length;
+}
+
+async function synoPendingClear() {
+    await browser.storage.local.set({ pending: [] });
+}
 
 async function synoBadgePaint(total) {
     const action = browser.action || browser.browserAction;
@@ -482,27 +655,12 @@ async function synoBadgePaint(total) {
     await action.setBadgeText({ text: total > 0 ? String(total) : "" });
 }
 
-/** Ajoute des échecs au compteur et rafraîchit la pastille. */
-async function synoBadgeBump(count) {
-    if (count <= 0) {
-        return;
-    }
-    const { failures } = await browser.storage.local.get({ failures: 0 });
-    const total = (Number(failures) || 0) + count;
-    await browser.storage.local.set({ failures: total });
-    await synoBadgePaint(total);
-}
-
-/** Remet le compteur à zéro : l'utilisateur est allé voir. */
-async function synoBadgeClear() {
-    await browser.storage.local.set({ failures: 0 });
-    await synoBadgePaint(0);
-}
-
-/** Réaffiche la pastille d'après le stockage, au réveil du script de fond. */
-async function synoBadgeRestore() {
-    const { failures } = await browser.storage.local.get({ failures: 0 });
-    await synoBadgePaint(Number(failures) || 0);
+/**
+ * Aligne la pastille sur la liste des échecs en attente. Un seul chiffre à
+ * tenir, donc aucun risque de le voir diverger de ce que montre le popup.
+ */
+async function synoBadgeSync() {
+    await synoBadgePaint((await synoPendingRead()).length);
 }
 
 /* ------------------------------------------------------------------ */
@@ -535,6 +693,7 @@ async function synoLogAdd(entry) {
         code: entry.code === undefined ? null : entry.code,
         message: entry.message || "",
         logins: entry.logins || 0,
+        retries: entry.retries || 0,
     });
     await browser.storage.local.set({
         log: entries.slice(-SYNO_LOG_MAX),
@@ -565,7 +724,8 @@ function synoLogAsText(entries, settings) {
         const code = e.code === null ? "-" : `DSM ${e.code}`;
         lignes.push(
             `${quand}  ${issue}  ${String(e.ms).padStart(6)} ms  ${code}` +
-                `  connexions:${e.logins}  → ${e.destination || "(défaut)"}`
+                `  connexions:${e.logins}  reprises:${e.retries || 0}` +
+                `  → ${e.destination || "(défaut)"}`
         );
         lignes.push(`    ${e.url}`);
         if (e.message) {

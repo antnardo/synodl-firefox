@@ -7,6 +7,7 @@
   --field: #ffffff;
   --accent: #1c6ea4;
   --ok: #1a7f37;
+  --warn: #b45309;
   --ko: #b42318;
 }
 
@@ -19,6 +20,7 @@
     --field: #2b2a33;
     --accent: #5aa6dc;
     --ok: #4ac26b;
+    --warn: #f0a33a;
     --ko: #ff6b62;
   }
 }
@@ -176,7 +178,9 @@ button:disabled {
 }
 
 body.popup {
-  width: 330px;
+  /* Assez large pour que la liste des échecs reste lisible : un nom de
+     fichier et sa raison, sans que tout parte en points de suspension. */
+  width: 380px;
   padding: 14px;
 }
 
@@ -225,7 +229,8 @@ body.popup .field {
 .logbox th:nth-child(3), .logbox td:nth-child(3) { width: 78px; }
 .logbox th:nth-child(4), .logbox td:nth-child(4) { width: 50px; }
 .logbox th:nth-child(5), .logbox td:nth-child(5) { width: 54px; }
-.logbox th:nth-child(6), .logbox td:nth-child(6) { width: 108px; }
+.logbox th:nth-child(6), .logbox td:nth-child(6) { width: 54px; }
+.logbox th:nth-child(7), .logbox td:nth-child(7) { width: 108px; }
 
 .logbox th,
 .logbox td {
@@ -289,5 +294,80 @@ body.popup .field {
 .logbox p.empty {
   margin: 0;
   padding: 12px;
+  color: var(--muted);
+}
+
+/* Liste des envois en échec, dans le popup : chacun avec de quoi le
+   retenter. Elle remplace l'ancien compteur, qu'on prenait pour un refus
+   de l'envoi en cours. */
+.pending {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.pending h2 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.pending-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.pending-row:last-child {
+  border-bottom: none;
+}
+
+.pending-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.pending-link {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-why,
+.pending-warn {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.pending-warn {
+  color: var(--warn);
+  margin-top: 2px;
+}
+
+.pending-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
+}
+
+.pending-actions button {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+button.ghost {
+  background: none;
+  border: 1px solid var(--border);
   color: var(--muted);
 }

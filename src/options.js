@@ -214,7 +214,16 @@ async function onLoadShares() {
 /* Journal                                                            */
 /* ------------------------------------------------------------------ */
 
-const COLONNES = ["Heure", "Résultat", "Durée", "Code", "Conn.", "Destination", "Lien"];
+const COLONNES = [
+    "Heure",
+    "Résultat",
+    "Durée",
+    "Code",
+    "Conn.",
+    "Repr.",
+    "Destination",
+    "Lien",
+];
 
 /** Heure locale à la seconde : le jour n'apparaît que s'il change. */
 function heureCourte(t, precedent) {
@@ -269,6 +278,7 @@ async function renderLog() {
         cellule(ligne, `${e.ms} ms`, "num");
         cellule(ligne, e.code === null ? "" : String(e.code), "num");
         cellule(ligne, e.logins ? String(e.logins) : "", "num");
+        cellule(ligne, e.retries ? String(e.retries) : "", "num");
         cellule(ligne, e.destination || "(défaut)");
         const lien = cellule(ligne, e.url, "link");
         if (e.message) {
@@ -330,6 +340,3 @@ document.getElementById("test").addEventListener("click", onTest);
 document.getElementById("load-shares").addEventListener("click", onLoadShares);
 restore();
 renderLog();
-// La page du journal est l'endroit où l'on vient lire les échecs : les y
-// afficher vaut les avoir vus.
-synoBadgeClear();

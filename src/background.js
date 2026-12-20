@@ -105,25 +105,6 @@ function pickUrl(info) {
     return "";
 }
 
-/** Nom de fichier lisible, quel que soit le schéma. */
-function shortLabel(url) {
-    if (url.startsWith("magnet:")) {
-        const name = new URLSearchParams(url.slice(url.indexOf("?") + 1)).get(
-            "dn"
-        );
-        return name || "lien magnet";
-    }
-    try {
-        const path = new URL(url).pathname;
-        const last = decodeURIComponent(
-            path.split("/").filter(Boolean).pop() || ""
-        );
-        return last || url;
-    } catch (err) {
-        return url;
-    }
-}
-
 /* ------------------------------------------------------------------ */
 /* Bannière injectée dans la page                                     */
 /* ------------------------------------------------------------------ */
@@ -379,10 +360,15 @@ async function sendUrls(urls, destination, tabId = null) {
 
     const fail = async (message) => {
         await announce(tabId, id, "error", "SynoDL", message, errorBanner);
-        for (const url of urls) {
-            await synoLogAdd({ url, destination, ok: false, message });
+        try {
+            for (const url of urls) {
+                await synoLogAdd({ url, destination, ok: false, message });
+                await synoPendingAdd({ url, destination, message });
+            }
+            await synoBadgeSync();
+        } catch (ignore) {
+            // La trace est secondaire : le refus, lui, a été annoncé.
         }
-        await synoBadgeBump(urls.length);
         return urls.map((url) => ({ url, ok: false, message }));
     };
 
@@ -409,7 +395,7 @@ async function sendUrls(urls, destination, tabId = null) {
             urls.length === 1
                 ? "Envoi à la Download Station…"
                 : `Envoi de ${urls.length} liens…`,
-            urls.length === 1 ? shortLabel(urls[0]) : `→ ${target}`,
+            urls.length === 1 ? synoShortLabel(urls[0]) : `→ ${target}`,
             0
         );
     }
@@ -421,13 +407,39 @@ async function sendUrls(urls, destination, tabId = null) {
     const results = [];
     for (const url of urls) {
         if (controller.signal.aborted) {
-            results.push({ url, ok: false, message: "Envoi annulé." });
+            // Deux abandons très différents : celui que l'utilisateur a
+            // demandé par la croix, et celui que nous avons décidé faute
+            // de réponse du NAS. Le premier ne se retente pas ; le second
+            // laisse des liens jamais tentés, qui doivent rester à portée
+            // de clic, sans quoi une série de trois liens n'en proposerait
+            // qu'un seul à retenter.
+            if (cancelled.has(id)) {
+                results.push({ url, ok: false, message: "Envoi annulé." });
+                continue;
+            }
+            const abandon =
+                "Envoi abandonné : le NAS ne répondait pas pour le lien " +
+                "précédent.";
+            results.push({ url, ok: false, message: abandon });
+            try {
+                await synoLogAdd({
+                    url,
+                    destination,
+                    ok: false,
+                    message: abandon,
+                });
+                await synoPendingAdd({ url, destination, message: abandon });
+                await synoBadgeSync();
+            } catch (ignore) {
+                // La trace est secondaire.
+            }
             continue;
         }
         // Chaque tentative est journalisée, réussie ou non : c'est la
         // comparaison des deux qui situe une panne intermittente.
         const debut = Date.now();
         const connexionsAvant = synoLoginsSoFar();
+        const reprisesAvant = synoRetriesSoFar();
         const trace = (ok, err) => ({
             url,
             destination,
@@ -436,19 +448,71 @@ async function sendUrls(urls, destination, tabId = null) {
             code: err ? err.code : null,
             message: err ? err.message : "",
             logins: synoLoginsSoFar() - connexionsAvant,
+            retries: synoRetriesSoFar() - reprisesAvant,
         });
-        try {
-            await synoCreateTask(settings, url, destination, controller.signal);
-            results.push({ url, ok: true, message: "" });
-            await synoLogAdd(trace(true, null));
-        } catch (err) {
-            results.push({ url, ok: false, message: err.message });
-            await synoLogAdd(trace(false, err));
-            // NAS injoignable : les URL suivantes échoueraient de la même
-            // façon, chacune sur son propre délai. On s'arrête là.
-            if (err.transport) {
-                controller.abort();
+
+        // La connexion peut être rejouée : le dire tout de suite, sinon la
+        // reprise ne ferait que doubler l'attente sans rien montrer.
+        const onRetry = () => {
+            if (!okBanner) {
+                return;
             }
+            showBanner(
+                tabId,
+                id,
+                "pending",
+                "Le NAS ne répond pas, nouvelle tentative…",
+                synoShortLabel(url),
+                0
+            ).catch(() => {});
+        };
+
+        let echec = null;
+        try {
+            await synoCreateTask(
+                settings,
+                url,
+                destination,
+                controller.signal,
+                onRetry
+            );
+        } catch (err) {
+            echec = err;
+        }
+        results.push(
+            echec
+                ? { url, ok: false, message: echec.message }
+                : { url, ok: true, message: "" }
+        );
+
+        // Hors du try : une panne de journalisation ou de stockage ne doit
+        // jamais changer le sort d'un envoi qui, lui, a abouti.
+        try {
+            await synoLogAdd(trace(!echec, echec));
+            if (echec && cancelled.has(id)) {
+                // Annulé à la main : ni pastille ni ligne à retenter.
+                await synoPendingRemove(url, destination);
+            } else if (echec) {
+                await synoPendingAdd({
+                    url,
+                    destination,
+                    message: echec.message,
+                    code: echec.code,
+                    // Création expirée : transport faux, expiré vrai.
+                    maybeCreated: Boolean(echec.timedOut && !echec.transport),
+                });
+            } else {
+                await synoPendingRemove(url, destination);
+            }
+            await synoBadgeSync();
+        } catch (ignore) {
+            // Tant pis pour la trace : l'envoi garde son verdict.
+        }
+
+        // NAS injoignable : les URL suivantes échoueraient de la même
+        // façon, chacune sur son propre délai. On s'arrête là.
+        if (echec && echec.transport) {
+            controller.abort();
         }
     }
     pendingSends.delete(id);
@@ -462,14 +526,20 @@ async function sendUrls(urls, destination, tabId = null) {
         return results;
     }
     if (failures.length > 0) {
-        await synoBadgeBump(failures.length);
+        // L'heure dans le titre : une bannière d'échec ne se referme plus
+        // seule, et sans elle on ne saurait pas si on lit un échec présent
+        // ou celui d'il y a vingt minutes.
+        const quand = new Date().toLocaleTimeString("fr-FR", {
+            hour: "2-digit",
+            minute: "2-digit",
+        });
         await announce(
             tabId,
             id,
             "error",
             failures.length === results.length
-                ? "Échec de l'envoi"
-                : `${failures.length} envoi(s) en échec`,
+                ? `Échec de l'envoi à ${quand}`
+                : `${failures.length} envoi(s) en échec à ${quand}`,
             failures[0].message,
             errorBanner
         );
@@ -480,7 +550,7 @@ async function sendUrls(urls, destination, tabId = null) {
             "ok",
             "Ajouté à la Download Station",
             results.length === 1
-                ? `${shortLabel(results[0].url)} → ${target}`
+                ? `${synoShortLabel(results[0].url)} → ${target}`
                 : `${results.length} liens → ${target}`,
             okBanner
         );
@@ -516,12 +586,42 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
     sendUrls([url], destination, tabId);
 });
 
+/**
+ * Clés des échecs en cours de reprise. Un double clic sur « Retenter » ne
+ * doit pas envoyer deux fois le même lien.
+ */
+const retrying = new Set();
+
+/**
+ * Rejoue un envoi de la liste des échecs. Le travail se fait ici, dans le
+ * script de fond, pour qu'il survive à la fermeture du popup.
+ */
+async function retryPending(url, destination) {
+    const cle = synoPendingKey(url, destination);
+    if (retrying.has(cle)) {
+        return { ok: false, busy: true };
+    }
+    retrying.add(cle);
+    try {
+        // sendUrls tient déjà le journal, la liste et la pastille : un
+        // succès retire la ligne, un nouvel échec la met à jour.
+        const results = await sendUrls([url], destination);
+        const premier = results[0] || { ok: false, message: "" };
+        return { ok: premier.ok, message: premier.message };
+    } finally {
+        retrying.delete(cle);
+    }
+}
+
 browser.runtime.onMessage.addListener((message) => {
     if (!message) {
         return undefined;
     }
     if (message.type === "send") {
         return sendUrls(message.urls, message.destination);
+    }
+    if (message.type === "retry") {
+        return retryPending(message.url, message.destination);
     }
     if (message.type === "cancel") {
         const controller = pendingSends.get(message.id);
@@ -551,4 +651,4 @@ browser.runtime.onStartup.addListener(buildMenus);
 buildMenus();
 // Le script de fond est une page d'événements : Firefox la décharge entre
 // deux envois, et la pastille doit être repeinte à chaque réveil.
-synoBadgeRestore();
+synoBadgeSync();

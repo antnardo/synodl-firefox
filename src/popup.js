@@ -7,6 +7,8 @@
  * session DSM reste partagée avec le menu contextuel.
  */
 
+const pendingBox = document.getElementById("pending");
+const pendingList = document.getElementById("pending-list");
 const urlsField = document.getElementById("urls");
 const destinationField = document.getElementById("destination");
 const statusBox = document.getElementById("status");
@@ -37,17 +39,10 @@ async function restore() {
         return;
     }
 
-    // Ouvrir le popup vaut « j'ai vu » : on annonce les échecs en attente,
-    // puis on éteint la pastille.
-    const { failures } = await browser.storage.local.get({ failures: 0 });
-    if (failures > 0) {
-        setStatus(
-            `${failures} envoi(s) en échec depuis la dernière fois. ` +
-                "Le détail est dans le journal des réglages.",
-            "ko"
-        );
-        await synoBadgeClear();
-    }
+    // Les échecs en attente se listent plus bas, avec leur heure et de quoi
+    // les retenter : rien dans la zone de statut, qui ne dit que le sort de
+    // l'envoi en cours.
+    await renderPending();
 }
 
 async function onSend() {
@@ -93,6 +88,111 @@ async function onFromTab() {
     }
     urlsField.value = lines.join("\n");
 }
+
+/** Heure seule : la liste ne garde que des échecs récents. */
+function heureEchec(t) {
+    return new Date(t).toLocaleTimeString("fr-FR", {
+        hour: "2-digit",
+        minute: "2-digit",
+    });
+}
+
+/**
+ * Dessine la liste des échecs en attente, chacun avec de quoi le retenter
+ * ou le retirer. Construite par le DOM et non par du HTML : un nom de
+ * fichier venu d'un lien ne doit jamais devenir du balisage.
+ */
+async function renderPending() {
+    const pending = await synoPendingRead();
+    pendingList.textContent = "";
+    pendingBox.hidden = pending.length === 0;
+
+    for (const echec of pending.slice().reverse()) {
+        const ligne = document.createElement("div");
+        ligne.className = "pending-row";
+
+        const texte = document.createElement("div");
+        texte.className = "pending-text";
+
+        const titre = document.createElement("div");
+        titre.className = "pending-link";
+        titre.textContent = `${heureEchec(echec.t)}  ${synoShortLabel(
+            echec.url
+        )}`;
+        titre.title = echec.url;
+        texte.append(titre);
+
+        const raison = document.createElement("div");
+        raison.className = "pending-why";
+        raison.textContent = echec.code
+            ? `${echec.message} (code ${echec.code})`
+            : echec.message;
+        raison.title = echec.message;
+        texte.append(raison);
+
+        if (echec.maybeCreated) {
+            const garde = document.createElement("div");
+            garde.className = "pending-warn";
+            garde.textContent =
+                "La tâche a peut-être été créée : vérifiez avant de retenter.";
+            texte.append(garde);
+        }
+        ligne.append(texte);
+
+        const boutons = document.createElement("div");
+        boutons.className = "pending-actions";
+
+        const retenter = document.createElement("button");
+        retenter.type = "button";
+        retenter.className = "primary";
+        retenter.textContent = "Retenter";
+        retenter.addEventListener("click", async () => {
+            // Désarmer tout de suite : le second clic d'un double clic ne
+            // doit pas partir, et le fond refuse déjà les doublons.
+            retenter.disabled = true;
+            retirer.disabled = true;
+            raison.textContent = "Envoi en cours…";
+            const reponse = await browser.runtime.sendMessage({
+                type: "retry",
+                url: echec.url,
+                destination: echec.destination,
+            });
+            // La liste se redessine seule par storage.onChanged ; il ne
+            // reste à traiter que le refus pour cause d'envoi déjà en vol.
+            if (reponse && reponse.busy) {
+                retenter.disabled = false;
+                retirer.disabled = false;
+                raison.textContent = "Envoi déjà en cours.";
+            }
+        });
+        boutons.append(retenter);
+
+        const retirer = document.createElement("button");
+        retirer.type = "button";
+        retirer.className = "ghost";
+        retirer.textContent = "Retirer";
+        retirer.title = "Oublier cet échec sans le retenter";
+        retirer.addEventListener("click", async () => {
+            retenter.disabled = true;
+            retirer.disabled = true;
+            await synoPendingRemove(echec.url, echec.destination);
+            await synoBadgeSync();
+            await renderPending();
+        });
+        boutons.append(retirer);
+
+        ligne.append(boutons);
+        pendingList.append(ligne);
+    }
+}
+
+// La liste vit dans le stockage : la suivre tient le popup à jour pendant
+// qu'un envoi se joue dans le script de fond, popup ouvert ou non.
+browser.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.pending) {
+        renderPending();
+    }
+});
 
 document.getElementById("send").addEventListener("click", onSend);
 document.getElementById("from-tab").addEventListener("click", onFromTab);
