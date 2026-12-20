@@ -36,6 +36,15 @@ const SYNO_DEFAULTS = {
 const SYNO_TIMEOUT_MS = 15000;
 
 /**
+ * Délai du second essai de connexion, plus long que le premier. Le premier
+ * sert à détecter vite ; une fois qu'il a établi que le NAS ne répond pas du
+ * tac au tac, rien ne justifie que le second soit aussi pressé. Ce qu'on
+ * attend là est un NAS occupé qui se libère, ce qui prend des dizaines de
+ * secondes, pas une réponse immédiate.
+ */
+const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;
+
+/**
  * Délai de la création de tâche, beaucoup plus long, parce que Download
  * Station ne répond qu'après avoir résolu le lien : en-têtes HTTP de la
  * source pour un fichier, trackers et DHT pour un magnet. Cette attente ne
@@ -233,6 +242,13 @@ async function synoRequest(
 let synoSession = null;
 
 /**
+ * Connexion en cours, partagée. Deux envois lancés ensemble sans session
+ * ouverte en ouvraient deux, ce qui doublait la charge sur l'opération DSM
+ * la plus lente, justement celle qui expire.
+ */
+let synoLoginFlight = null;
+
+/**
  * Nombre de connexions DSM ouvertes depuis le chargement du script. Un envoi
  * qui en consomme une a trouvé sa session caduque : c'est la signature d'une
  * session reprise par un autre client (code 107), que le journal rapporte.
@@ -264,7 +280,12 @@ function synoSessionKey(settings) {
  * Si `otpCode` est fourni, on demande en plus un jeton d'appareil (`did`)
  * que l'on stocke : les connexions suivantes n'auront plus besoin du code 2FA.
  */
-async function synoLogin(settings, otpCode = "", signal = null) {
+async function synoLogin(
+    settings,
+    otpCode = "",
+    signal = null,
+    timeout = SYNO_TIMEOUT_MS
+) {
     if (!settings.host || !settings.username) {
         throw new SynoError(
             "Configurez d'abord l'adresse du NAS et le compte DSM."
@@ -289,7 +310,10 @@ async function synoLogin(settings, otpCode = "", signal = null) {
         params.device_id = settings.deviceId;
     }
 
-    const json = await synoRequest(settings, "entry.cgi", params, { signal });
+    const json = await synoRequest(settings, "entry.cgi", params, {
+        signal,
+        timeout,
+    });
     if (!json.success) {
         const code = json.error && json.error.code;
         throw new SynoError(describeError(code, ERRORS_AUTH), code);
@@ -317,40 +341,50 @@ async function synoGetSid(
     onRetry = null
 ) {
     const key = synoSessionKey(settings);
-    if (!force && synoSession && synoSession.key === key) {
-        return synoSession.sid;
+    if (!force) {
+        const connue = await synoSessionLoad();
+        if (connue && connue.key === key) {
+            return connue.sid;
+        }
     }
 
-    const { sid, deviceId } = await synoLoginTwice(settings, signal, onRetry);
+    const { sid, deviceId } = await synoLoginShared(
+        settings,
+        key,
+        signal,
+        onRetry
+    );
     if (deviceId && deviceId !== settings.deviceId) {
         await browser.storage.local.set({ deviceId });
     }
-    synoSession = { key, sid };
+    await synoSessionSave({ key, sid });
     return sid;
 }
 
-/** Une connexion, puis une seconde si la première est restée sans réponse. */
-async function synoLoginTwice(settings, signal, onRetry) {
+/**
+ * Une connexion, puis une seconde, plus patiente, si la première est restée
+ * sans réponse. Elle ne porte aucun signal d'appelant : elle est partagée,
+ * et personne ne doit pouvoir l'interrompre pour les autres. Ses deux délais
+ * la bornent.
+ */
+async function synoLoginTwice(settings, onRetry) {
     try {
-        return await synoLogin(settings, "", signal);
+        return await synoLogin(settings);
     } catch (err) {
         if (!err.timedOut) {
             throw err;
         }
-        // Annulée entre les deux : ne pas repartir pour un tour.
-        if (signal && signal.aborted) {
-            throw new SynoError("Envoi annulé.", null, true);
-        }
         synoLoginRetries += 1;
         if (onRetry) {
-            try {
-                onRetry();
-            } catch (ignore) {
-                // Prévenir l'écran ne doit jamais faire échouer l'envoi.
-            }
+            onRetry();
         }
         try {
-            return await synoLogin(settings, "", signal);
+            return await synoLogin(
+                settings,
+                "",
+                null,
+                SYNO_LOGIN_RETRY_TIMEOUT_MS
+            );
         } catch (second) {
             if (!second.timedOut) {
                 throw second;
@@ -358,9 +392,10 @@ async function synoLoginTwice(settings, signal, onRetry) {
             const where = `${settings.host}:${settings.port}`;
             throw new SynoError(
                 `Pas de réponse de ${where} à la connexion, deux essais ` +
-                    `en ${(2 * SYNO_TIMEOUT_MS) / 1000} s. Le NAS peut ` +
-                    "être éteint, hors du réseau, ou trop occupé pour " +
-                    "répondre.",
+                    `en ${
+                        (SYNO_TIMEOUT_MS + SYNO_LOGIN_RETRY_TIMEOUT_MS) / 1000
+                    } s. Le NAS peut être éteint, hors du réseau, ou trop ` +
+                    "occupé pour répondre.",
                 null,
                 true,
                 true
@@ -369,8 +404,115 @@ async function synoLoginTwice(settings, signal, onRetry) {
     }
 }
 
-function synoResetSession() {
+/**
+ * Relit le SID dans `storage.session`.
+ *
+ * La page de fond est une page d'événements : Firefox la décharge après une
+ * demi-minute d'inactivité, et la variable meurt avec elle. Chaque envoi un
+ * peu espacé se reconnectait donc, multipliant les connexions — et la
+ * connexion est précisément ce qui expire. `storage.session` vit en mémoire
+ * et ne touche pas le disque : un jeton de session n'a rien à y faire.
+ */
+async function synoSessionLoad() {
+    if (synoSession) {
+        return synoSession;
+    }
+    if (!browser.storage.session) {
+        return null;
+    }
+    try {
+        const { session } = await browser.storage.session.get({
+            session: null,
+        });
+        if (session && session.key && session.sid) {
+            synoSession = session;
+        }
+    } catch (ignore) {
+        // Sans elle on retombe sur l'ancien comportement : une connexion.
+    }
+    return synoSession;
+}
+
+async function synoSessionSave(session) {
+    synoSession = session;
+    if (!browser.storage.session) {
+        return;
+    }
+    try {
+        await browser.storage.session.set({ session });
+    } catch (ignore) {
+        // La session reste en mémoire pour cette vie de la page.
+    }
+}
+
+async function synoResetSession() {
     synoSession = null;
+    synoLoginFlight = null;
+    if (!browser.storage.session) {
+        return;
+    }
+    try {
+        await browser.storage.session.remove("session");
+    } catch (ignore) {
+        // Rien à faire : la copie en mémoire est déjà effacée.
+    }
+}
+
+/**
+ * Attend une connexion partagée sans pouvoir la tuer.
+ *
+ * La croix d'un envoi rend la main tout de suite à celui qui l'a cliquée,
+ * mais ne doit pas emporter la connexion qu'un autre envoi attend encore.
+ */
+function synoAwaitShared(promesse, signal) {
+    if (!signal) {
+        return promesse;
+    }
+    if (signal.aborted) {
+        return Promise.reject(new SynoError("Envoi annulé.", null, true));
+    }
+    return new Promise((resolve, reject) => {
+        const parti = () =>
+            reject(new SynoError("Envoi annulé.", null, true));
+        signal.addEventListener("abort", parti, { once: true });
+        promesse.then(resolve, reject).finally(() => {
+            signal.removeEventListener("abort", parti);
+        });
+    });
+}
+
+/** Une seule connexion en vol, quel que soit le nombre d'envois en attente. */
+function synoLoginShared(settings, key, signal, onRetry) {
+    if (!synoLoginFlight || synoLoginFlight.key !== key) {
+        // Tous ceux qui attendent cette connexion doivent être prévenus de
+        // sa reprise, pas seulement celui qui l'a ouverte : les autres
+        // resteraient sur un bandeau qui tourne sans rien dire.
+        const avis = [];
+        const promesse = synoLoginTwice(settings, () => {
+            for (const prevenir of avis) {
+                try {
+                    prevenir();
+                } catch (ignore) {
+                    // Prévenir l'écran ne fait jamais échouer un envoi.
+                }
+            }
+        });
+        synoLoginFlight = { key, promesse, avis };
+        // Le ménage se fait sur une chaîne déjà rattrapée : un `finally`
+        // posé sur la promesse brute en rendrait une autre, rejetée et sans
+        // gestionnaire, si tous les appelants sont repartis.
+        promesse
+            .catch(() => {})
+            .then(() => {
+                if (synoLoginFlight && synoLoginFlight.promesse === promesse) {
+                    synoLoginFlight = null;
+                }
+            });
+    }
+    if (onRetry) {
+        synoLoginFlight.avis.push(onRetry);
+    }
+    return synoAwaitShared(synoLoginFlight.promesse, signal);
 }
 
 async function synoWithSession(
@@ -386,7 +528,7 @@ async function synoWithSession(
         if (!(err instanceof SynoError) || !ERRORS_RETRYABLE.includes(err.code)) {
             throw err;
         }
-        synoResetSession();
+        await synoResetSession();
         return callback(await synoGetSid(settings, true, signal, onRetry));
     }
 }

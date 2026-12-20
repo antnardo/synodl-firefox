@@ -454,7 +454,10 @@ async function sendUrls(urls, destination, tabId = null) {
         // La connexion peut être rejouée : le dire tout de suite, sinon la
         // reprise ne ferait que doubler l'attente sans rien montrer.
         const onRetry = () => {
-            if (!okBanner) {
+            // La connexion est partagée et peut répondre après coup : ne
+            // rien afficher pour un envoi déjà terminé ou abandonné, sinon
+            // l'avis rouvrirait une carte que l'on vient de fermer.
+            if (!okBanner || !pendingSends.has(id) || controller.signal.aborted) {
                 return;
             }
             showBanner(
