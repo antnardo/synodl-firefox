@@ -270,10 +270,13 @@ authentication — so a busy NAS, one transcoding or running a backup or
 spinning disks back up, can blow past fifteen seconds while being perfectly
 healthy. The first attempt is there to find that out quickly; once it has,
 there is no reason for the second to be in the same hurry, since what it is
-waiting for is a NAS that frees up, which takes tens of seconds. Retrying is
-free of consequence: that step only obtains a session token, it creates no
-task, so a second attempt cannot produce a duplicate download. Creating a
-task is never replayed, for exactly the opposite reason.
+waiting for is a NAS that frees up, which takes tens of seconds. Retrying cannot
+produce a duplicate download: that step only obtains a session token and
+creates no task. It is not free, though. A login that timed out on our side
+may well have been accepted by the NAS, the answer merely arriving too late,
+so the replay can leave a session behind that nobody will use. DSM expires
+those on its own. Creating a task is never replayed, because there the same
+uncertainty would mean the same film downloaded twice.
 
 The wait is not silent. The banner says *the NAS is not answering, trying
 again* the moment the first attempt expires, so the news arrives after
@@ -521,9 +524,18 @@ unloaded when idle and took the session with it — the SID now survives in
 two. Failed sends are listed in the popup with a button to send them again,
 keeping the whole link so a magnet survives the trip.
 
-The package passes AMO validation with no errors and no warnings, and the
-whole chain — DSM login, context menu, task creation — has been verified
-against a DS920+ running DSM 7.3.
+The package passes AMO validation with no errors and no warnings. What it has
+*not* had is a run against a real NAS: unlike 1.3.0, this version has been
+exercised only against a simulated DSM, because reproducing a slow login
+means repeatedly failing to sign in, and DSM blocks an address that does
+that. The chain it changes — login, retry, session reuse — is therefore
+covered by tests and not by a DS920+.
+
+One known limit, unverified either way. The background page is an event page,
+and creating a task is allowed 120 seconds; whether Firefox keeps the page
+alive for a send that long with the popup closed has not been established. If
+it does not, that send would vanish without reaching the log or the failure
+list.
 
 ---
 

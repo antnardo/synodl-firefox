@@ -616,12 +616,28 @@ async function retryPending(url, destination) {
     }
 }
 
+/**
+ * Oublie un échec sans le retenter.
+ *
+ * Le popup passe par ici plutôt que d'écrire lui-même : c'est un autre
+ * contexte, donc une autre file d'écriture, et deux files ne se protègent
+ * pas l'une de l'autre. Toutes les écritures de la liste se font ici.
+ */
+async function forgetPending(url, destination) {
+    const retire = await synoPendingRemove(url, destination);
+    await synoBadgeSync();
+    return { ok: retire };
+}
+
 browser.runtime.onMessage.addListener((message) => {
     if (!message) {
         return undefined;
     }
     if (message.type === "send") {
         return sendUrls(message.urls, message.destination);
+    }
+    if (message.type === "forget") {
+        return forgetPending(message.url, message.destination);
     }
     if (message.type === "retry") {
         return retryPending(message.url, message.destination);

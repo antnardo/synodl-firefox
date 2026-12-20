@@ -719,6 +719,31 @@ function synoShortLabel(url) {
     }
 }
 
+/**
+ * File des écritures du stockage.
+ *
+ * Journal et liste des échecs se lisent en entier, se modifient, puis se
+ * réécrivent en entier. Deux envois parallèles qui finissent ensemble
+ * liraient le même tableau, et le second écraserait la ligne du premier.
+ * Les faire passer un par un coûte quelques millisecondes et supprime la
+ * course.
+ *
+ * Cela ne vaut qu'au sein d'un script : le popup et la page de fond sont
+ * deux contextes séparés, chacun avec sa file. C'est pourquoi le popup ne
+ * retire pas une ligne lui-même et le demande à la page de fond.
+ */
+let synoStoreQueue = Promise.resolve();
+
+function synoStoreSerial(travail) {
+    const suite = synoStoreQueue.then(travail, travail);
+    // Un échec ne doit pas bloquer la file derrière lui.
+    synoStoreQueue = suite.then(
+        () => undefined,
+        () => undefined
+    );
+    return suite;
+}
+
 /** Échecs retenus pour être retentés. Au-delà, les plus anciens tombent. */
 const SYNO_PENDING_MAX = 50;
 
@@ -742,42 +767,46 @@ async function synoPendingRead() {
  * retentera depuis cette liste, et un magnet tronqué ne vaut rien.
  */
 async function synoPendingAdd(entry) {
-    const pending = await synoPendingRead();
-    const cle = synoPendingKey(entry.url, entry.destination);
-    const ligne = {
-        t: Date.now(),
-        url: entry.url,
-        destination: entry.destination || "",
-        message: entry.message || "",
-        code: entry.code === undefined ? null : entry.code,
-        // Une création expirée a pu aboutir côté NAS : le redire avant de
-        // retenter évite un doublon de téléchargement.
-        maybeCreated: Boolean(entry.maybeCreated),
-    };
-    const index = pending.findIndex(
-        (e) => synoPendingKey(e.url, e.destination) === cle
-    );
-    if (index >= 0) {
-        pending[index] = ligne;
-    } else {
-        pending.push(ligne);
-    }
-    await browser.storage.local.set({
-        pending: pending.slice(-SYNO_PENDING_MAX),
+    return synoStoreSerial(async () => {
+        const pending = await synoPendingRead();
+        const cle = synoPendingKey(entry.url, entry.destination);
+        const ligne = {
+            t: Date.now(),
+            url: entry.url,
+            destination: entry.destination || "",
+            message: entry.message || "",
+            code: entry.code === undefined ? null : entry.code,
+            // Une création expirée a pu aboutir côté NAS : le redire avant de
+            // retenter évite un doublon de téléchargement.
+            maybeCreated: Boolean(entry.maybeCreated),
+        };
+        const index = pending.findIndex(
+            (e) => synoPendingKey(e.url, e.destination) === cle
+        );
+        if (index >= 0) {
+            pending[index] = ligne;
+        } else {
+            pending.push(ligne);
+        }
+        await browser.storage.local.set({
+            pending: pending.slice(-SYNO_PENDING_MAX),
+        });
     });
 }
 
 /** Retire un échec : retenté avec succès, ou écarté à la main. */
 async function synoPendingRemove(url, destination) {
-    const pending = await synoPendingRead();
-    const cle = synoPendingKey(url, destination);
-    const reste = pending.filter(
-        (e) => synoPendingKey(e.url, e.destination) !== cle
-    );
-    if (reste.length !== pending.length) {
-        await browser.storage.local.set({ pending: reste });
-    }
-    return reste.length !== pending.length;
+    return synoStoreSerial(async () => {
+        const pending = await synoPendingRead();
+        const cle = synoPendingKey(url, destination);
+        const reste = pending.filter(
+            (e) => synoPendingKey(e.url, e.destination) !== cle
+        );
+        if (reste.length !== pending.length) {
+            await browser.storage.local.set({ pending: reste });
+        }
+        return reste.length !== pending.length;
+    });
 }
 
 async function synoPendingClear() {
@@ -824,21 +853,23 @@ const SYNO_LOG_URL_MAX = 180;
  * qui lâche. Aucun identifiant n'y entre.
  */
 async function synoLogAdd(entry) {
-    const { log } = await browser.storage.local.get({ log: [] });
-    const entries = Array.isArray(log) ? log : [];
-    entries.push({
-        t: Date.now(),
-        url: String(entry.url || "").slice(0, SYNO_LOG_URL_MAX),
-        destination: entry.destination || "",
-        ok: Boolean(entry.ok),
-        ms: Math.round(entry.ms || 0),
-        code: entry.code === undefined ? null : entry.code,
-        message: entry.message || "",
-        logins: entry.logins || 0,
-        retries: entry.retries || 0,
-    });
-    await browser.storage.local.set({
-        log: entries.slice(-SYNO_LOG_MAX),
+    return synoStoreSerial(async () => {
+        const { log } = await browser.storage.local.get({ log: [] });
+        const entries = Array.isArray(log) ? log : [];
+        entries.push({
+            t: Date.now(),
+            url: String(entry.url || "").slice(0, SYNO_LOG_URL_MAX),
+            destination: entry.destination || "",
+            ok: Boolean(entry.ok),
+            ms: Math.round(entry.ms || 0),
+            code: entry.code === undefined ? null : entry.code,
+            message: entry.message || "",
+            logins: entry.logins || 0,
+            retries: entry.retries || 0,
+        });
+        await browser.storage.local.set({
+            log: entries.slice(-SYNO_LOG_MAX),
+        });
     });
 }
 

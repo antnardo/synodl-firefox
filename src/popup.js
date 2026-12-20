@@ -175,8 +175,13 @@ async function renderPending() {
         retirer.addEventListener("click", async () => {
             retenter.disabled = true;
             retirer.disabled = true;
-            await synoPendingRemove(echec.url, echec.destination);
-            await synoBadgeSync();
+            // Écrire depuis le popup courrait avec la page de fond, qui
+            // a sa propre file : on lui laisse toutes les écritures.
+            await browser.runtime.sendMessage({
+                type: "forget",
+                url: echec.url,
+                destination: echec.destination,
+            });
             await renderPending();
         });
         boutons.append(retirer);
