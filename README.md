@@ -131,7 +131,8 @@ Validate the way AMO does, using the current linter — a pinned version carries
 older compatibility data and lets warnings slip through:
 
 ```bash
-npx web-ext@latest lint --source-dir=. --self-hosted --ignore-files "dist/**" "build.sh"
+npx web-ext@latest lint --source-dir=. --self-hosted \
+  --ignore-files "dist/**" "build.sh" "tests/**"
 ```
 
 **B. Disable signature enforcement** — only possible on Firefox Developer
@@ -479,13 +480,46 @@ synodl/
 ├── icons/
 │   ├── icon.svg          Source, not shipped in the package
 │   └── icon-{48,96,128}.png
-└── src/
-    ├── syno.js           DSM API client (auth, tasks, shares)
-    ├── background.js     Context menu, sending, notifications
-    ├── options.html/.js  Settings and log
-    ├── popup.html/.js    Manual sending from the toolbar
-    └── style.css         Light and dark themes
+├── src/
+│   ├── syno.js           DSM API client (auth, tasks, shares)
+│   ├── background.js     Context menu, sending, notifications
+│   ├── options.html/.js  Settings and log
+│   ├── popup.html/.js    Manual sending from the toolbar
+│   └── style.css         Light and dark themes
+└── tests/
+    ├── run.sh            Runs every Node suite
+    ├── test-*.mjs        The suites themselves
+    └── firefox/          The event-page bench, needs a real Firefox
 ```
+
+None of `tests/` is shipped: `build.sh` names `manifest.json`, `src` and
+`icons`, and nothing else.
+
+### Tests
+
+```bash
+./tests/run.sh
+```
+
+Seven suites, a few seconds, no Firefox, no network and no NAS. Each loads
+`src/syno.js` and `src/background.js` into a `vm` context and hands them a
+fake `browser` and a fake `fetch`, so they exercise the real code — sending,
+cancelling, the log, the failure list, session reuse, timeouts and replays —
+against a NAS that answers however the test needs it to.
+
+What they cannot do is tell you whether Firefox keeps the background page
+alive, because they have no Firefox. That is what `tests/firefox/banc.py` is
+for: it drives a headless Firefox over WebDriver BiDi against a local server
+standing in for DSM, told how long to stall, and watches whether a long send
+survives the popup being closed. It needs `websockets`, a Firefox at the path
+named at the top of the file, and a few minutes.
+
+```bash
+python3 tests/firefox/banc.py
+```
+
+It is the only test that found the bug it was written for, and it is worth
+replaying before any release that touches the long waits.
 
 Regenerate the icons after editing the SVG:
 

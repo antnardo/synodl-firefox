@@ -54,7 +54,7 @@ jobs:
       - name: Validate the package
         run: |
           npx --yes web-ext@latest lint --source-dir=. --self-hosted \
-            --ignore-files "dist/**" "build.sh" "icons/icon.svg"
+            --ignore-files "dist/**" "build.sh" "icons/icon.svg" "tests/**"
 
       - name: Upload to AMO and wait for signing
         env:
@@ -63,7 +63,7 @@ jobs:
         run: |
           npx --yes web-ext@latest sign --source-dir=. --channel=unlisted \
             --api-key="$AMO_JWT_ISSUER" --api-secret="$AMO_JWT_SECRET" \
-            --ignore-files "dist/**" "build.sh" "icons/icon.svg"
+            --ignore-files "dist/**" "build.sh" "icons/icon.svg" "tests/**"
 
       - name: Collect the signed archive
         id: artifact

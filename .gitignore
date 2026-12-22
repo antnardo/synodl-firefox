@@ -1,2 +1,9 @@
 dist/
 .DS_Store
+
+# Le banc Firefox fabrique à chaque essai une copie de l'extension, un profil
+# neuf et son fichier de délais. Rien de cela n'a sa place au dépôt, et le
+# profil contient une base Firefox.
+tests/firefox/ext/
+tests/firefox/profil/
+tests/firefox/delais.json
