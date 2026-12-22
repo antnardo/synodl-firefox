@@ -422,6 +422,7 @@ local network.
 | Timeouts | `AbortSignal.timeout`, 15 s per API call, 120 s to create |
 | Login retry | one replay on timeout, 30 s, counted in `retries` |
 | Session | SID in `storage.session`, shared in-flight login |
+| Stale session | 106, 107, 119, and a 105 on a cached SID, all replayed |
 | Staying awake | `runtime.getPlatformInfo` every 20 s during a send |
 | Log | a 300-entry ring buffer in `storage.local`, under `log` |
 | Failure list | 50 entries under `pending`, counted on `action.setBadgeText` |
@@ -525,11 +526,26 @@ The extension logs show up in `about:debugging` → **Inspect** next to SynoDL.
 
 ## Status
 
-Version 1.5.0 is the current version, distributed through the
+Version 1.5.1 is the current version, distributed through the
 [releases](https://github.com/antnardo/synodl-firefox/releases) as
-`synodl-1.5.0.xpi`, next to the `updates.json` that installed copies read.
+`synodl-1.5.1.xpi`, next to the `updates.json` that installed copies read.
 
-It answers a failure that 1.4.0's own log finally explained, in two layers.
+It repairs something 1.5.0 introduced. Keeping the SID in `storage.session`
+meant it now outlived the background page, and so survived the night — and
+a NAS that hibernates until morning forgets the session without being asked.
+Presented with a SID from a session it no longer knows, DSM answers 105,
+which is also its code for an account that lacks rights on Download Station,
+and that was the message the user got: two mornings running, a wrong
+accusation, cleared only by opening the settings and testing the connection,
+whose one relevant effect is to throw the cached SID away. The 105 is now
+replayed when the SID came from the cache, since a real rights problem will
+refuse the fresh login just the same and a forgotten session will not. Three
+tests hold it: the morning send succeeds after one reconnection, two 105s in
+a row still report a rights problem, and a 105 on a login made seconds ago
+is never replayed.
+
+Version 1.5.0 answered a failure that 1.4.0's own log finally explained, in
+two layers.
 The deadline on the DSM login was too tight for a busy NAS, so a healthy NAS
 was being called unreachable; a login that times out is now played once more,
 more patiently, the banner says so while it happens, and the message no

@@ -158,7 +158,7 @@ async function onTest() {
 
     setStatus("Connexion au NAS…");
     try {
-        synoResetSession();
+        await synoResetSession();
         // Séquentiel : deux connexions simultanées sur la même session DSM
         // invalideraient l'une l'autre (erreur 107).
         const info = await synoGetInfo(settings);

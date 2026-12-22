@@ -79,7 +79,7 @@ const ERRORS_COMMON = {
     102: "API absente du NAS (Download Station est-il installé ?)",
     103: "Méthode inexistante",
     104: "Version d'API non supportée par ce DSM",
-    105: "Ce compte DSM n'a pas les droits sur Download Station",
+    105: "Accès refusé : ce compte DSM n'a probablement pas les droits sur Download Station",
     106: "Session expirée",
     107: "Session interrompue par une autre connexion",
     119: "Session invalide (SID refusé)",
@@ -115,6 +115,20 @@ const ERRORS_TASK = {
 
 /** Codes renvoyés par une session devenue caduque : on retente une fois. */
 const ERRORS_RETRYABLE = [106, 107, 119];
+
+/**
+ * Le 105 est à double sens. DSM le rend quand le compte n'a pas les droits
+ * sur Download Station, et c'est ce que dit son libellé ; mais il le rend
+ * aussi, au lieu d'un 106 ou d'un 119, quand on lui présente le SID d'une
+ * session qu'il a oubliée — après une nuit d'hibernation du NAS, par
+ * exemple.
+ *
+ * Les deux se séparent en essayant : un compte sans droits refusera tout
+ * autant la connexion neuve, une session morte non. On ne rejoue donc le
+ * 105 que si le SID venait du cache, et si le second échoue aussi, c'est
+ * bien de droits qu'il s'agit et le libellé devient juste.
+ */
+const ERROR_SESSION_OR_RIGHTS = 105;
 
 function describeError(code, table) {
     return table[code] || ERRORS_COMMON[code] || `Erreur DSM ${code}`;
@@ -352,7 +366,7 @@ async function synoGetSid(
     if (!force) {
         const connue = await synoSessionLoad();
         if (connue && connue.key === key) {
-            return connue.sid;
+            return { sid: connue.sid, recycle: true };
         }
     }
 
@@ -374,7 +388,7 @@ async function synoGetSid(
         await browser.storage.local.set({ deviceId });
     }
     await synoSessionSave({ key, sid });
-    return sid;
+    return { sid, recycle: false };
 }
 
 /**
@@ -549,15 +563,20 @@ async function synoWithSession(
     signal = null,
     onRetry = null
 ) {
-    const sid = await synoGetSid(settings, false, signal, onRetry);
+    const { sid, recycle } = await synoGetSid(settings, false, signal, onRetry);
     try {
         return await callback(sid);
     } catch (err) {
-        if (!(err instanceof SynoError) || !ERRORS_RETRYABLE.includes(err.code)) {
+        const rejouable =
+            err instanceof SynoError &&
+            (ERRORS_RETRYABLE.includes(err.code) ||
+                (err.code === ERROR_SESSION_OR_RIGHTS && recycle));
+        if (!rejouable) {
             throw err;
         }
         await synoResetSession();
-        return callback(await synoGetSid(settings, true, signal, onRetry));
+        const neuf = await synoGetSid(settings, true, signal, onRetry);
+        return callback(neuf.sid);
     }
 }
 
