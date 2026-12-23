@@ -440,7 +440,6 @@ async function sendUrls(urls, destination, tabId = null) {
         // comparaison des deux qui situe une panne intermittente.
         const debut = Date.now();
         const connexionsAvant = synoLoginsSoFar();
-        const reprisesAvant = synoRetriesSoFar();
         const trace = (ok, err) => ({
             url,
             destination,
@@ -449,12 +448,12 @@ async function sendUrls(urls, destination, tabId = null) {
             code: err ? err.code : null,
             message: err ? err.message : "",
             logins: synoLoginsSoFar() - connexionsAvant,
-            retries: synoRetriesSoFar() - reprisesAvant,
+            loginMs: suivi.loginMs,
         });
 
-        // La connexion peut être rejouée : le dire tout de suite, sinon la
-        // reprise ne ferait que doubler l'attente sans rien montrer.
-        const onRetry = () => {
+        // La connexion peut tarder des minutes : le dire, sinon le bandeau
+        // tournerait sans qu'on sache s'il se passe quelque chose.
+        const onSlow = () => {
             // La connexion est partagée et peut répondre après coup : ne
             // rien afficher pour un envoi déjà terminé ou abandonné, sinon
             // l'avis rouvrirait une carte que l'on vient de fermer.
@@ -465,11 +464,12 @@ async function sendUrls(urls, destination, tabId = null) {
                 tabId,
                 id,
                 "pending",
-                "Le NAS ne répond pas, nouvelle tentative…",
+                "Le NAS tarde à ouvrir la session, l'envoi attend…",
                 synoShortLabel(url),
                 0
             ).catch(() => {});
         };
+        const suivi = { onSlow, loginMs: 0 };
 
         let echec = null;
         try {
@@ -478,7 +478,7 @@ async function sendUrls(urls, destination, tabId = null) {
                 url,
                 destination,
                 controller.signal,
-                onRetry
+                suivi
             );
         } catch (err) {
             echec = err;
@@ -601,8 +601,8 @@ const retrying = new Set();
  * Battement qui tient la page d'événements éveillée pendant un envoi.
  *
  * Firefox décharge cette page après une trentaine de secondes sans rien à
- * faire, or une création de tâche a droit à 120 s, le temps que Download
- * Station résolve le lien. Mesuré dans un Firefox sans interface : une
+ * faire, or une création de tâche a droit à 120 s par défaut, le temps que
+ * Download Station résolve le lien. Mesuré dans un Firefox sans interface : une
  * création de 10 s aboutit, une de 45 s voit la page déchargée, et l'envoi
  * disparaît sans ligne au journal ni dans la liste — exactement le cas que
  * ce long délai existe pour couvrir.
@@ -689,8 +689,13 @@ browser.storage.onChanged.addListener((changes, area) => {
     if (changes.destinations) {
         buildMenus();
     }
+    // Firefox annonce toutes les clés enregistrées, même inchangées. Sans
+    // comparer, « Tester la connexion » ferait échouer l'envoi qui attend
+    // sa session au même moment.
     const credentialKeys = ["protocol", "host", "port", "username", "password"];
-    if (credentialKeys.some((key) => key in changes)) {
+    const change = (key) =>
+        key in changes && changes[key].oldValue !== changes[key].newValue;
+    if (credentialKeys.some(change)) {
         synoDropSession();
     }
 });

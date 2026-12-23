@@ -82,6 +82,25 @@
         signalées même avec « Aucun ».
       </p>
 
+      <h2>Attente</h2>
+      <div class="row">
+        <div>
+          <label for="login-timeout">Connexion au NAS (secondes)</label>
+          <input id="login-timeout" type="number" min="30" max="290" placeholder="180" />
+        </div>
+        <div>
+          <label for="create-timeout">Création de la tâche (secondes)</label>
+          <input id="create-timeout" type="number" min="30" max="290" placeholder="120" />
+        </div>
+      </div>
+      <p class="hint">
+        Temps laissé avant de renoncer, de 30 à 290 secondes. Un NAS occupé
+        peut garder une connexion en attente plusieurs minutes ; la bannière
+        prévient au bout de 15 secondes, et sa croix abandonne. Allongez la
+        création si Download Station tarde à résoudre les liens. Un champ vide
+        reprend la valeur par défaut, et le changement vaut dès l'envoi suivant.
+      </p>
+
       <div class="buttons">
         <button id="save" class="primary" type="button">Enregistrer</button>
         <button id="test" type="button">Tester la connexion</button>
@@ -94,7 +113,8 @@
         code renvoyé par DSM. Un code 107 sur plusieurs lignes signale une
         session reprise par un autre client ; un 401 que Download Station a
         atteint son nombre maximum de tâches. La colonne « conn. » compte les
-        reconnexions qu'il a fallu pour cet envoi.
+        connexions qu'il a fallu pour cet envoi, et « attente » le temps passé
+        à attendre que le NAS ouvre la session.
       </p>
       <div class="buttons">
         <button id="log-refresh" type="button">Rafraîchir</button>

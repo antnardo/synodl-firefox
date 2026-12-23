@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 const root = `${import.meta.dirname}/../src`;
 const syno = readFileSync(`${root}/syno.js`, "utf8").replace(
     "const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 200;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 400;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.6,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;");
 const background = readFileSync(`${root}/background.js`, "utf8");
 
 const keepAlive = setInterval(() => {}, 1000);
@@ -83,8 +84,10 @@ state.fetchImpl = (url, init) => new Promise((_, rej) => {
 await ctx.sendUrls(["http://x/4"], "", 42);
 log = await ctx.synoLogRead();
 assert.equal(log[0].code, null);
-assert.match(log[0].message, /Pas de réponse/);
-assert.ok(log[0].ms >= 580, `deux essais attendus ~600 ms, vue ${log[0].ms}`);
+assert.match(log[0].message, /pas ouvert de session/);
+assert.ok(log[0].loginMs >= 580, `attente journalisée : ${log[0].loginMs} ms`);
+assert.match(ctx.synoLogAsText(log, { protocol: "https", host: "nas.local", port: 5001 }), /attente:\d{3} ms/);
+assert.ok(log[0].ms >= 580, `attente de connexion attendue ~600 ms, vue ${log[0].ms}`);
 console.log(`3. délai dépassé journalisé, durée ${log[0].ms} ms`);
 
 // 4. Rotation : le journal ne dépasse pas SYNO_LOG_MAX.

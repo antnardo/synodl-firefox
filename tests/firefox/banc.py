@@ -4,6 +4,12 @@ Firefox sans interface, profil neuf, WebDriver BiDi sans geckodriver, et un
 faux DSM local qui tarde. On déclenche un envoi, on ferme la page qui l'a
 demandé, on attend plus que le délai de mise en veille, puis on regarde si
 l'envoi a laissé une trace.
+
+    banc.py             tous les cas, l'un après l'autre
+    banc.py 0 2         ces cas-là seulement
+
+Un cas ne peut pas être interrogé en cours de route, cela réveillerait la page
+que l'on observe. Pour aller plus vite, lancer un cas par copie du dépôt.
 """
 import asyncio
 import json
@@ -154,7 +160,7 @@ async def principal():
                 "log": [], "pending": [], "boots": 0,
             }})
             print(f"réglages posés, faux DSM sur le port {port_dsm}")
-            await lance_les_cas(bidi, ctx, page)
+            await lance_les_cas(bidi, ctx, page, port_dsm)
     finally:
         ff.terminate()
         dsm.terminate()
@@ -194,11 +200,25 @@ async def etat(bidi, ctx):
     return await demande(bidi, ctx, {"action": "etat"})
 
 
-async def lance_les_cas(bidi, ctx, page):
+async def lance_les_cas(bidi, ctx, page, port_dsm):
     inactif = 35  # le délai de mise en veille annoncé est d'environ 30 s
 
-    for nom, delai in (("création de 10 s", 10), ("création de 45 s", 45)):
-        (ICI / "delais.json").write_text(json.dumps({"login": 0, "create": delai}))
+    # (nom, retard de la connexion, retard de la création, réenregistrer les
+    # réglages pendant l'attente). 170 s de connexion tiennent dans les 180 s
+    # par défaut. Le deuxième cas fait ce que fait « Tester la connexion » :
+    # réenregistrer les mêmes identifiants alors qu'un envoi attend sa session.
+    cas = (("connexion de 170 s", 170, 0, False),
+           ("connexion de 20 s, réglages réenregistrés", 20, 0, True),
+           ("création de 10 s", 0, 10, False),
+           ("création de 45 s", 0, 45, False))
+    choisis = [int(a) for a in sys.argv[1:]] or range(len(cas))
+    for nom, login, create, reenregistre in (cas[i] for i in choisis):
+        if login:
+            # Une session ouverte par un cas précédent sauterait la connexion.
+            await demande(bidi, ctx, {"action": "reglages",
+                                      "valeurs": {"password": f"banc-{login}"}})
+        delai = login + create
+        (ICI / "delais.json").write_text(json.dumps({"login": login, "create": create}))
         avant = await etat(bidi, ctx)
 
         # On lance l'envoi sans attendre, puis on ferme la page : c'est le
@@ -208,6 +228,11 @@ async def lance_les_cas(bidi, ctx, page):
                                      "urls": [f"http://example.org/{nom.replace(' ', '-')}.iso"]})
         await asyncio.sleep(1)
         await bidi.envoie("browsingContext.close", {"context": onglet})
+        if reenregistre:
+            await asyncio.sleep(4)
+            await demande(bidi, ctx, {"action": "reglages", "valeurs": {
+                "protocol": "http", "host": "127.0.0.1", "port": port_dsm,
+                "username": "banc", "password": f"banc-{login}"}})
         print(f"\n[{nom}] envoi lancé, page fermée ; j'attends {delai + inactif} s")
 
         t0 = time.time()

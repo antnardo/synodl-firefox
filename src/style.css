@@ -229,7 +229,7 @@ body.popup .field {
 .logbox th:nth-child(3), .logbox td:nth-child(3) { width: 78px; }
 .logbox th:nth-child(4), .logbox td:nth-child(4) { width: 50px; }
 .logbox th:nth-child(5), .logbox td:nth-child(5) { width: 54px; }
-.logbox th:nth-child(6), .logbox td:nth-child(6) { width: 54px; }
+.logbox th:nth-child(6), .logbox td:nth-child(6) { width: 78px; }
 .logbox th:nth-child(7), .logbox td:nth-child(7) { width: 108px; }
 
 .logbox th,

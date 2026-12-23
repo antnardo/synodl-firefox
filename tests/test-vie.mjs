@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 const root = `${import.meta.dirname}/../src`;
 const syno = readFileSync(`${root}/syno.js`, "utf8")
     .replace("const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 150;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 300;")
-    .replace("const SYNO_CREATE_TIMEOUT_MS = 120000;", "const SYNO_CREATE_TIMEOUT_MS = 400;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.45,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;")
+    .replace("createTimeout: 120,", "createTimeout: 0.4,");
 const background = readFileSync(`${root}/background.js`, "utf8")
     .replace("const HEARTBEAT_MS = 20000;", "const HEARTBEAT_MS = 15;");
 
@@ -173,43 +174,38 @@ await cas("changement d'identifiants : session effacée", async () => {
     assert.equal(etat.logins, 2, "une nouvelle connexion est ouverte");
 });
 
-// 6. Le second essai est plus patient que le premier.
-await cas("second essai plus patient que le premier", async () => {
+// 6. « Tester la connexion » réenregistre les réglages. Firefox annonce alors
+//    toutes les clés, même inchangées : l'envoi qui attend sa session survit.
+await cas("réglages réenregistrés à l'identique : l'envoi en attente survit", async () => {
     const ctx = nouvelleVie();
     await new Promise((r) => setTimeout(r, 15));
-    const duree = [];
+    let debloque;
+    const lente = new Promise((r) => { debloque = r; });
     etat.fetchImpl = async (url, init) => {
-        if (!estLogin(init)) return okJson({ task_id: "t" });
-        const t0 = Date.now();
-        return new Promise((_, rej) => {
-            const fire = () => { duree.push(Date.now() - t0); rej(init.signal.reason); };
-            if (init.signal.aborted) return fire();
-            init.signal.addEventListener("abort", fire);
-        });
+        if (estLogin(init)) { etat.logins += 1; await lente; return okJson({ sid: "S" }); }
+        return okJson({ task_id: "t" });
     };
-    const r = await ctx.sendUrls(["https://example.org/a.iso"], "", 7);
-    assert.equal(r[0].ok, false);
-    assert.equal(duree.length, 2, "deux essais");
-    assert.ok(duree[0] >= 130 && duree[0] < 260, `premier essai court : ${duree[0]} ms`);
-    assert.ok(duree[1] >= 280, `second essai plus long : ${duree[1]} ms`);
-    assert.match(r[0].message, /deux essais en 0\.45 s/, r[0].message);
+    const envoi = ctx.sendUrls(["https://example.org/a.iso"], "", 7);
+    await new Promise((r) => setTimeout(r, 20));
+    const memes = {};
+    for (const k of ["protocol", "host", "port", "username", "password"]) {
+        memes[k] = { oldValue: base[k], newValue: base[k] };
+    }
+    await ctx.__onStorage(memes, "local");
+    debloque();
+    const r = await envoi;
+    assert.equal(r[0].ok, true, r[0].message);
+    assert.equal(etat.logins, 1);
 });
 
 // 7. Tous ceux qui attendent la connexion partagée sont prévenus.
-await cas("reprise annoncée aux deux envois, pas au seul premier", async () => {
+await cas("lenteur annoncée aux deux envois, pas au seul premier", async () => {
     const ctx = nouvelleVie();
     await new Promise((r) => setTimeout(r, 15));
-    let essais = 0;
     etat.fetchImpl = async (url, init) => {
         if (!estLogin(init)) return okJson({ task_id: "t" });
-        essais += 1;
-        if (essais === 1) {
-            return new Promise((_, rej) => {
-                const fire = () => rej(init.signal.reason);
-                if (init.signal.aborted) return fire();
-                init.signal.addEventListener("abort", fire);
-            });
-        }
+        etat.logins += 1;
+        await new Promise((r) => setTimeout(r, 250));
         return okJson({ sid: "S" });
     };
     const a = ctx.sendUrls(["https://example.org/a.iso"], "", 7);
@@ -217,14 +213,14 @@ await cas("reprise annoncée aux deux envois, pas au seul premier", async () => 
     const [ra, rb] = await Promise.all([a, b]);
     assert.equal(ra[0].ok, true);
     assert.equal(rb[0].ok, true);
-    assert.equal(essais, 2, "une connexion partagée, rejouée une fois");
-    const avis = etat.banners.filter((x) => x.title.includes("nouvelle tentative"));
+    assert.equal(etat.logins, 1, "une connexion partagée, jamais relancée");
+    const avis = etat.banners.filter((x) => x.title.includes("tarde"));
     const cibles = new Set(avis.map((x) => x.id));
     assert.equal(cibles.size, 2, `les deux envois sont prévenus, vu ${cibles.size}`);
 });
 
 // 8. Un avis tardif ne rouvre pas une carte fermée.
-await cas("envoi annulé : pas d'avis de reprise après coup", async () => {
+await cas("envoi annulé : pas d'avis de lenteur après coup", async () => {
     const ctx = nouvelleVie();
     await new Promise((r) => setTimeout(r, 15));
     etat.fetchImpl = async (url, init) => {
@@ -242,10 +238,10 @@ await cas("envoi annulé : pas d'avis de reprise après coup", async () => {
     await envoi;
     const avant = etat.banners.length;
 
-    // La connexion partagée vit sa vie : son premier essai expire après.
+    // La connexion partagée vit sa vie : son avis de lenteur tombe après.
     await new Promise((r) => setTimeout(r, 200));
     const tardifs = etat.banners.slice(avant)
-        .filter((x) => x.id === id && x.title.includes("nouvelle tentative"));
+        .filter((x) => x.id === id && x.title.includes("tarde"));
     assert.equal(tardifs.length, 0, "aucune carte rouverte après l'annulation");
 });
 

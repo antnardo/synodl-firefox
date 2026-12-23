@@ -199,6 +199,7 @@ Extension settings (`about:addons` → SynoDL → Preferences):
 | 2FA code | only if the account requires it, once |
 | Destinations | one path per line, e.g. `video/Films` |
 | Confirmation | in-page banner, system notification, or none |
+| Waits | seconds allowed to sign in, and to create a task |
 | Log | the last 300 sends, with the code DSM returned |
 | Failures | banner stays until dismissed, count badged on the toolbar |
 
@@ -261,38 +262,34 @@ different waits hide behind one spinner:
 
 | Request | Deadline | What exceeding it means |
 | --- | --- | --- |
-| Login, version, shared folders | 15 s, then 30 s | the NAS is not answering |
+| Login | 180 s, with a notice after 15 s | the NAS never opened the session |
+| Version, shared folders | 15 s | the NAS is not answering |
 | Creating a task | 120 s | Download Station is still resolving the link |
 
-A login that gets no answer is **played once more** before anything is
-reported, and the second attempt is the patient one. Signing in is by far the
-slowest thing DSM does — milliseconds of dispatch, then seconds of actual
-authentication — so a busy NAS, one transcoding or running a backup or
-spinning disks back up, can blow past fifteen seconds while being perfectly
-healthy. The first attempt is there to find that out quickly; once it has,
-there is no reason for the second to be in the same hurry, since what it is
-waiting for is a NAS that frees up, which takes tens of seconds. Retrying cannot
-produce a duplicate download: that step only obtains a session token and
-creates no task. It is not free, though. A login that timed out on our side
-may well have been accepted by the NAS, the answer merely arriving too late,
-so the replay can leave a session behind that nobody will use. DSM expires
-those on its own. Creating a task is never replayed, because there the same
-uncertainty would mean the same film downloaded twice.
+Those are the defaults, and two of them are settings, under **Attente**: the
+time allowed for signing in and the time allowed to create a task, each from
+30 to 290 seconds. A change applies from the next send. The ceiling sits just
+under Firefox's own, which drops a request left unanswered for 300 seconds.
 
-The wait is not silent. The banner says *the NAS is not answering, trying
-again* the moment the first attempt expires, so the news arrives after
-fifteen seconds whatever happens next. A NAS that really is switched off
-takes forty-five seconds to be called that, and the banner's cross stops the
-wait at any point.
+Signing in is the one thing DSM can leave hanging while it answers everything
+else. The NAS this was studied on usually opens a session in about three
+seconds, but it regularly held logins back, for 16 to 158 seconds across the
+seven cases on record, while it went on answering other requests. Its
+connection log shows what became of them: every login had arrived, and all of
+those waiting were accepted within the same few seconds, including the ones
+the extension had already given up on. What makes DSM hold them is not
+established. The NAS was busy each time, but it was sometimes just as busy
+when a login went straight through.
 
-Do not expect too much of the retry. On the incident that prompted it, three
-quarters of a minute passed between the attempt that gave up and the one that
-worked — longer than any deadline worth imposing on someone waiting — so the
-replay might well not have been enough there. Why that NAS went quiet is not
-established: it was heavily loaded, but it was just as loaded while other
-sends were going through, and one login started seconds after another
-answered in under ten. The replay is cheap insurance against a brief stall,
-not a guarantee. The failure list below is what covers the rest.
+So a login is sent **once** and left open. Sending a second one gains nothing,
+since both come out of the queue together, and it leaves a session behind that
+nobody uses. That is most likely why a connection test seemed to unblock
+things: it joined the same queue and came out with the rest.
+
+The wait is not silent. After fifteen seconds the banner says that the NAS is
+slow to open the session and that the send is waiting, and its cross gives up
+at any point. A long allowance costs little when the NAS is switched off: the
+connection itself fails after about 75 seconds, whatever the setting.
 
 Creating a task is slow for a reason that has nothing to do with the NAS:
 Download Station answers only once it has resolved the link, fetching the
@@ -323,7 +320,7 @@ The DSM code is what separates failures that look identical on screen:
 | 107 | the session was taken over by another client on the same account |
 | 401 | Download Station is at its maximum number of tasks |
 | 402, 403 | the destination is denied, or does not exist |
-| none, around 45 s | the NAS itself did not answer, twice |
+| none, around 180 s | the NAS never opened the session |
 | none, around 120 s | Download Station could not resolve the link in time |
 
 The **conn.** column counts the DSM logins a single send needed. A zero is
@@ -331,10 +328,9 @@ the normal case, the session being reused. Repeated ones mean the session
 keeps being invalidated, which points at the same account being used
 elsewhere: give the extension a DSM account of its own.
 
-The **repr.** column counts logins that had to be played a second time. A
-send that succeeded with a 1 there is one the retry rescued; without the
-column those slow spells would heal invisibly and their cause would stay
-unknown.
+The **attente** column is the time spent waiting for that session, separate
+from the total. A long wait there points at DSM holding the login back; a long
+total with little waiting points at Download Station resolving the link.
 
 #### Staying awake
 
@@ -420,8 +416,9 @@ local network.
 | Fallback | `SYNO.DownloadStation2.Task` v2 when the v1 API is absent |
 | Folders | `SYNO.FileStation.List` v2 `list_share` |
 | Banner | `scripting.executeScript` into the active tab, shadow DOM |
-| Timeouts | `AbortSignal.timeout`, 15 s per API call, 120 s to create |
-| Login retry | one replay on timeout, 30 s, counted in `retries` |
+| Timeouts | `AbortSignal.timeout`, 15 s per API call |
+| Waits | `loginTimeout`, `createTimeout` in `storage.local`, seconds |
+| Slow login | sent once, never replayed, notice after 15 s |
 | Session | SID in `storage.session`, shared in-flight login |
 | Stale session | 106, 107, 119, and a 105 on a cached SID, all replayed |
 | Staying awake | `runtime.getPlatformInfo` every 20 s during a send |
@@ -501,7 +498,7 @@ None of `tests/` is shipped: `build.sh` names `manifest.json`, `src` and
 ./tests/run.sh
 ```
 
-Seven suites, a few seconds, no Firefox, no network and no NAS. Each loads
+Eight suites, a few seconds, no Firefox, no network and no NAS. Each loads
 `src/syno.js` and `src/background.js` into a `vm` context and hands them a
 fake `browser` and a fake `fetch`, so they exercise the real code — sending,
 cancelling, the log, the failure list, session reuse, timeouts and replays —
@@ -534,11 +531,10 @@ done
 
 ## Troubleshooting
 
-- **No answer to the login, two attempts** — certificate not trusted
-  (step 0), wrong address or port, or you are not on the local network. A NAS
-  that is powered down produces this after forty-five seconds, but so does
-  one that is merely very busy, which is why the message no longer claims to
-  know which. The log's duration column tells them apart.
+- **The NAS did not open a session in 180 s** — it received the login, or may
+  have, and never answered. A very busy NAS does this. Raise the login wait
+  under **Attente** if it keeps happening. A NAS that is powered down, or a
+  wrong address, usually fails sooner and is reported as unreachable.
 - **Download Station did not answer in 120 s** — not a NAS problem. The link's
   source is not responding, so Download Station cannot resolve it. Check in
   Download Station before sending again: the task is often there already.
@@ -560,11 +556,20 @@ The extension logs show up in `about:debugging` → **Inspect** next to SynoDL.
 
 ## Status
 
-Version 1.5.1 is the current version, distributed through the
+Version 1.6.0 is the current version, distributed through the
 [releases](https://github.com/antnardo/synodl-firefox/releases) as
-`synodl-1.5.1.xpi`, next to the `updates.json` that installed copies read.
+`synodl-1.6.0.xpi`, next to the `updates.json` that installed copies read.
 
-It repairs something 1.5.0 introduced. Keeping the SID in `storage.session`
+It fixes the first send of the day failing until a connection test was run.
+DSM was holding the login back, then accepting it after the extension had
+given up; [Usage](#usage) says what its connection log shows. The
+login is now sent once and left open for up to 180 seconds instead of being
+abandoned at 15 and replayed. That wait and the one for creating a task are
+settings, so changing them no longer takes a release. Running a connection
+test while a send is waiting no longer makes that send fail, and the log shows
+how long each send waited for its session.
+
+Version 1.5.1 repaired something 1.5.0 introduced. Keeping the SID in `storage.session`
 meant it now outlived the background page, and so survived the night — and
 a NAS that hibernates until morning forgets the session without being asked.
 Presented with a SID from a session it no longer knows, DSM answers 105,
@@ -594,7 +599,7 @@ The package passes AMO validation with no errors and no warnings. What it has
 *not* had is a run against a real NAS: unlike 1.3.0, this version has been
 exercised only against a simulated DSM, because reproducing a slow login
 means repeatedly failing to sign in, and DSM blocks an address that does
-that. The chain it changes — login, retry, session reuse — is therefore
+that. The chain it changes — login, waiting, session reuse — is therefore
 covered by tests and not by a DS920+.
 
 That gap was closed for the one thing that could not be settled by argument.
@@ -605,7 +610,9 @@ through; one answering after 45 s did not — the background page had been
 unloaded, and the send was gone with no line in the log, nothing in the
 failure list, and a banner left spinning. Exactly the case the 120-second
 allowance exists for. With the heartbeat below, the same 45-second create
-completes, and so does one of 100 seconds.
+completes, and so does one of 100 seconds. A login held for 170 seconds comes
+through as well, and so does a send whose settings are saved again, unchanged,
+while it waits for its session.
 
 ---
 

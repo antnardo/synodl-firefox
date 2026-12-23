@@ -10,14 +10,27 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 rates=0
 
+# Les suites ne partagent rien : elles tournent ensemble, puis on rend compte
+# dans l'ordre.
+sorties="$(mktemp -d)"
+trap 'rm -rf "$sorties"' EXIT
+for suite in "$here"/test-*.mjs; do
+	nom="$(basename "$suite" .mjs)"
+	(
+		node "$suite" >"$sorties/$nom.txt" 2>&1
+		echo "$?" >"$sorties/$nom.code"
+	) &
+done
+wait
+
 for suite in "$here"/test-*.mjs; do
 	nom="$(basename "$suite" .mjs)"
 	printf '%-18s ' "$nom"
-	if sortie="$(node "$suite" 2>&1)"; then
+	if [ "$(cat "$sorties/$nom.code")" = 0 ]; then
 		printf 'ok\n'
 	else
 		printf 'ÉCHEC\n'
-		printf '%s\n' "$sortie" | sed 's/^/    /'
+		sed 's/^/    /' "$sorties/$nom.txt"
 		rates=$((rates + 1))
 	fi
 done

@@ -26,32 +26,49 @@ const SYNO_DEFAULTS = {
     deviceId: "",
     destinations: [],
     feedback: "banner",
+    loginTimeout: 180,
+    createTimeout: 120,
 };
 
 /**
- * Délai des requêtes qui ne sortent pas du NAS : connexion, info, partages.
- * Elles se jouent entre Firefox et DSM, et répondent en quelques dizaines de
+ * Délai des requêtes ordinaires, info et partages. Elles se jouent entre
+ * Firefox et DSM, session ouverte, et répondent en quelques dizaines de
  * millisecondes. Les dépasser signifie vraiment que le NAS ne répond pas.
  */
 const SYNO_TIMEOUT_MS = 15000;
 
-/**
- * Délai du second essai de connexion, plus long que le premier. Le premier
- * sert à détecter vite ; une fois qu'il a établi que le NAS ne répond pas du
- * tac au tac, rien ne justifie que le second soit aussi pressé. Ce qu'on
- * attend là est un NAS occupé qui se libère, ce qui prend des dizaines de
- * secondes, pas une réponse immédiate.
- */
-const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;
+/** Passé ce temps, on annonce que la connexion tarde, sans l'interrompre. */
+const SYNO_SLOW_MS = SYNO_TIMEOUT_MS;
 
 /**
- * Délai de la création de tâche, beaucoup plus long, parce que Download
- * Station ne répond qu'après avoir résolu le lien : en-têtes HTTP de la
- * source pour un fichier, trackers et DHT pour un magnet. Cette attente ne
- * dépend pas du NAS mais du site d'en face, et rien ne la borne de son côté.
- * Un délai court la transforme en échec alors que la tâche part quand même.
+ * Bornes des deux attentes réglables, en secondes : `loginTimeout`, le temps
+ * laissé au NAS pour ouvrir une session, et `createTimeout`, celui
+ * laissé à Download Station pour créer une tâche.
+ *
+ * Elles se règlent parce qu'aucune valeur ne vaut pour tous, ni même pour un
+ * seul NAS : le même ouvre une session en trois secondes, ou la garde en
+ * attente de 16 à 158 s avant de la valider. La création, elle, attend que
+ * Download Station ait résolu le lien, ce qui dépend de la source.
+ *
+ * Le plafond reste sous les 300 s où Firefox coupe de lui-même une requête
+ * sans réponse (`network.http.response.timeout`) : à égalité, sa coupure
+ * passerait pour un NAS injoignable.
  */
-const SYNO_CREATE_TIMEOUT_MS = 120000;
+const SYNO_WAIT_MIN_S = 30;
+const SYNO_WAIT_MAX_S = 290;
+
+/** Une attente saisie, ramenée dans ses bornes ; vide ou illisible = défaut. */
+function synoWaitSeconds(name, value) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+        return SYNO_DEFAULTS[name];
+    }
+    return Math.min(SYNO_WAIT_MAX_S, Math.max(SYNO_WAIT_MIN_S, seconds));
+}
+
+function synoWaitMs(settings, name) {
+    return Math.round(synoWaitSeconds(name, settings[name]) * 1000);
+}
 
 class SynoError extends Error {
     /**
@@ -59,9 +76,8 @@ class SynoError extends Error {
      * injoignable, délai dépassé, envoi annulé. Réessayer une autre URL de
      * la même série ne servirait alors à rien.
      *
-     * `timedOut` isole le seul de ces cas qui mérite d'être rejoué : le
-     * silence. Un mot de passe refusé ou un envoi annulé ne se retentent
-     * pas, et une erreur réseau immédiate ne gagnerait rien à l'être.
+     * `timedOut` isole le silence : la requête est partie, le NAS a pu la
+     * traiter, et l'on n'en sait rien.
      */
     constructor(message, code = null, transport = false, timedOut = false) {
         super(message);
@@ -158,6 +174,9 @@ async function synoLoadSettings() {
         settings.feedback = settings.notify === false ? "none" : "banner";
     }
     settings.port = Number(settings.port) || 5001;
+    for (const name of ["loginTimeout", "createTimeout"]) {
+        settings[name] = synoWaitSeconds(name, settings[name]);
+    }
     if (!Array.isArray(settings.destinations)) {
         settings.destinations = [];
     }
@@ -170,14 +189,15 @@ async function synoLoadSettings() {
  * Le drapeau `transport` dit à l'appelant s'il faut renoncer aux liens
  * suivants. Un NAS injoignable le mérite ; une création qui traîne, non,
  * car la lenteur vient de la source du lien et la source suivante peut
- * très bien répondre tout de suite.
+ * très bien répondre tout de suite. `creating` les distingue : les deux
+ * attentes se règlent, leur durée ne dit plus de laquelle il s'agit.
  */
-function synoNetworkError(settings, err, timeout = SYNO_TIMEOUT_MS) {
+function synoNetworkError(settings, err, timeout, creating) {
     const where = `${settings.host}:${settings.port}`;
     if (err.name === "AbortError") {
         return new SynoError("Envoi annulé.", null, true);
     }
-    if (err.name === "TimeoutError" && timeout === SYNO_CREATE_TIMEOUT_MS) {
+    if (err.name === "TimeoutError" && creating) {
         return new SynoError(
             "Download Station n'a pas répondu en " +
                 `${timeout / 1000} s. Le NAS met ce temps à résoudre un ` +
@@ -215,7 +235,12 @@ async function synoRequest(
     settings,
     cgi,
     params,
-    { method = "POST", signal = null, timeout = SYNO_TIMEOUT_MS } = {}
+    {
+        method = "POST",
+        signal = null,
+        timeout = SYNO_TIMEOUT_MS,
+        creating = false,
+    } = {}
 ) {
     const url = `${synoBaseUrl(settings)}/${cgi}`;
     const body = new URLSearchParams(params);
@@ -240,7 +265,7 @@ async function synoRequest(
             });
         }
     } catch (err) {
-        throw synoNetworkError(settings, err, timeout);
+        throw synoNetworkError(settings, err, timeout, creating);
     }
 
     if (!response.ok) {
@@ -277,19 +302,8 @@ let synoSessionGen = 0;
  */
 let synoLoginCount = 0;
 
-/**
- * Nombre de connexions rejouées après expiration. Sans ce compteur, une
- * reprise réussie ne laisserait aucune trace et ces lenteurs deviendraient
- * invisibles alors que leur cause reste inconnue.
- */
-let synoLoginRetries = 0;
-
 function synoLoginsSoFar() {
     return synoLoginCount;
-}
-
-function synoRetriesSoFar() {
-    return synoLoginRetries;
 }
 
 function synoSessionKey(settings) {
@@ -301,13 +315,11 @@ function synoSessionKey(settings) {
  *
  * Si `otpCode` est fourni, on demande en plus un jeton d'appareil (`did`)
  * que l'on stocke : les connexions suivantes n'auront plus besoin du code 2FA.
+ *
+ * Elle attend `loginTimeout` en une seule fois. C'est la seule opération que
+ * DSM fasse attendre alors que tout le reste répond.
  */
-async function synoLogin(
-    settings,
-    otpCode = "",
-    signal = null,
-    timeout = SYNO_TIMEOUT_MS
-) {
+async function synoLogin(settings, otpCode = "") {
     if (!settings.host || !settings.username) {
         throw new SynoError(
             "Configurez d'abord l'adresse du NAS et le compte DSM."
@@ -332,10 +344,24 @@ async function synoLogin(
         params.device_id = settings.deviceId;
     }
 
-    const json = await synoRequest(settings, "entry.cgi", params, {
-        signal,
-        timeout,
-    });
+    const timeout = synoWaitMs(settings, "loginTimeout");
+    let json;
+    try {
+        json = await synoRequest(settings, "entry.cgi", params, { timeout });
+    } catch (err) {
+        if (!err.timedOut) {
+            throw err;
+        }
+        throw new SynoError(
+            `${settings.host}:${settings.port} n'a pas ouvert de session en ` +
+                `${timeout / 1000} s. Le NAS est peut-être trop occupé, ` +
+                "éteint ou hors du réseau. Cette attente se change dans les " +
+                "réglages de l'extension.",
+            null,
+            true,
+            true
+        );
+    }
     if (!json.success) {
         const code = json.error && json.error.code;
         throw new SynoError(describeError(code, ERRORS_AUTH), code);
@@ -347,20 +373,15 @@ async function synoLogin(
 /**
  * Rend un SID, en ouvrant une session si besoin.
  *
- * Une connexion expirée est rejouée une fois. C'est sans risque : cette
- * étape ne crée aucune tâche, elle ne fait qu'obtenir un SID, donc une
- * seconde tentative ne peut pas produire de doublon. Les autres échecs —
- * mot de passe refusé, 2FA, compte bloqué, annulation — sont définitifs et
- * remontent tels quels.
- *
- * `onRetry` prévient l'appelant au moment de rejouer, pour qu'il puisse le
- * dire à l'écran : sans cela, la reprise ne ferait que doubler le silence.
+ * `suivi` est facultatif. Sa fonction `onSlow` est appelée si la connexion
+ * tarde, pour que l'écran le dise. Son champ `loginMs` reçoit le temps passé
+ * à attendre la session, que le journal sépare de celui de la création.
  */
 async function synoGetSid(
     settings,
     force = false,
     signal = null,
-    onRetry = null
+    suivi = null
 ) {
     const key = synoSessionKey(settings);
     if (!force) {
@@ -371,12 +392,21 @@ async function synoGetSid(
     }
 
     const generation = synoSessionGen;
-    const { sid, deviceId } = await synoLoginShared(
-        settings,
-        key,
-        signal,
-        onRetry
-    );
+    const debut = Date.now();
+    let ouverte;
+    try {
+        ouverte = await synoLoginShared(
+            settings,
+            key,
+            signal,
+            suivi && suivi.onSlow
+        );
+    } finally {
+        if (suivi) {
+            suivi.loginMs = (suivi.loginMs || 0) + Date.now() - debut;
+        }
+    }
+    const { sid, deviceId } = ouverte;
     if (generation !== synoSessionGen) {
         throw new SynoError(
             "Les réglages ont changé pendant la connexion. Réessayez.",
@@ -389,49 +419,6 @@ async function synoGetSid(
     }
     await synoSessionSave({ key, sid });
     return { sid, recycle: false };
-}
-
-/**
- * Une connexion, puis une seconde, plus patiente, si la première est restée
- * sans réponse. Elle ne porte aucun signal d'appelant : elle est partagée,
- * et personne ne doit pouvoir l'interrompre pour les autres. Ses deux délais
- * la bornent.
- */
-async function synoLoginTwice(settings, onRetry) {
-    try {
-        return await synoLogin(settings);
-    } catch (err) {
-        if (!err.timedOut) {
-            throw err;
-        }
-        synoLoginRetries += 1;
-        if (onRetry) {
-            onRetry();
-        }
-        try {
-            return await synoLogin(
-                settings,
-                "",
-                null,
-                SYNO_LOGIN_RETRY_TIMEOUT_MS
-            );
-        } catch (second) {
-            if (!second.timedOut) {
-                throw second;
-            }
-            const where = `${settings.host}:${settings.port}`;
-            throw new SynoError(
-                `Pas de réponse de ${where} à la connexion, deux essais ` +
-                    `en ${
-                        (SYNO_TIMEOUT_MS + SYNO_LOGIN_RETRY_TIMEOUT_MS) / 1000
-                    } s. Le NAS peut être éteint, hors du réseau, ou trop ` +
-                    "occupé pour répondre.",
-                null,
-                true,
-                true
-            );
-        }
-    }
 }
 
 /**
@@ -523,36 +510,56 @@ function synoAwaitShared(promesse, signal) {
     });
 }
 
-/** Une seule connexion en vol, quel que soit le nombre d'envois en attente. */
-function synoLoginShared(settings, key, signal, onRetry) {
+/**
+ * Une seule connexion en vol, quel que soit le nombre d'envois en attente.
+ *
+ * Elle ne porte aucun signal d'appelant : elle est partagée, et personne ne
+ * doit pouvoir l'interrompre pour les autres. Son propre délai la borne.
+ *
+ * Elle n'est jamais relancée. DSM garde les connexions qu'il ne traite pas
+ * tout de suite et les valide ensemble, même celles que l'on a abandonnées :
+ * en envoyer une seconde ne la fait pas passer plus tôt et ouvre une session
+ * de trop. On dit donc seulement, passé SYNO_SLOW_MS, que le NAS tarde.
+ */
+function synoLoginShared(settings, key, signal, onSlow) {
     if (!synoLoginFlight || synoLoginFlight.key !== key) {
-        // Tous ceux qui attendent cette connexion doivent être prévenus de
-        // sa reprise, pas seulement celui qui l'a ouverte : les autres
-        // resteraient sur un bandeau qui tourne sans rien dire.
-        const avis = [];
-        const promesse = synoLoginTwice(settings, () => {
-            for (const prevenir of avis) {
+        const vol = {
+            key,
+            promesse: synoLogin(settings),
+            avis: [],
+            tarde: false,
+        };
+        // Tous ceux qui attendent sont prévenus, pas seulement celui qui a
+        // ouvert la connexion : les autres resteraient sur un bandeau qui
+        // tourne sans rien dire.
+        const minuterie = setTimeout(() => {
+            vol.tarde = true;
+            for (const prevenir of vol.avis) {
                 try {
                     prevenir();
                 } catch (ignore) {
                     // Prévenir l'écran ne fait jamais échouer un envoi.
                 }
             }
-        });
-        synoLoginFlight = { key, promesse, avis };
+        }, SYNO_SLOW_MS);
+        synoLoginFlight = vol;
         // Le ménage se fait sur une chaîne déjà rattrapée : un `finally`
         // posé sur la promesse brute en rendrait une autre, rejetée et sans
         // gestionnaire, si tous les appelants sont repartis.
-        promesse
+        vol.promesse
             .catch(() => {})
             .then(() => {
-                if (synoLoginFlight && synoLoginFlight.promesse === promesse) {
+                clearTimeout(minuterie);
+                if (synoLoginFlight === vol) {
                     synoLoginFlight = null;
                 }
             });
     }
-    if (onRetry) {
-        synoLoginFlight.avis.push(onRetry);
+    if (onSlow) {
+        synoLoginFlight.avis.push(onSlow);
+        if (synoLoginFlight.tarde) {
+            onSlow();
+        }
     }
     return synoAwaitShared(synoLoginFlight.promesse, signal);
 }
@@ -561,9 +568,9 @@ async function synoWithSession(
     settings,
     callback,
     signal = null,
-    onRetry = null
+    suivi = null
 ) {
-    const { sid, recycle } = await synoGetSid(settings, false, signal, onRetry);
+    const { sid, recycle } = await synoGetSid(settings, false, signal, suivi);
     try {
         return await callback(sid);
     } catch (err) {
@@ -575,7 +582,7 @@ async function synoWithSession(
             throw err;
         }
         await synoResetSession();
-        const neuf = await synoGetSid(settings, true, signal, onRetry);
+        const neuf = await synoGetSid(settings, true, signal, suivi);
         return callback(neuf.sid);
     }
 }
@@ -590,16 +597,16 @@ async function synoWithSession(
  * `url` accepte http(s), ftp, magnet, ed2k… `destination` est un chemin
  * relatif à la racine des partages, sans slash initial (ex. `video/Films`).
  * Vide = destination par défaut de Download Station. Interrompre `signal`
- * abandonne l'envoi, quelle que soit l'étape en cours. `onRetry` est appelé
- * si la connexion doit être rejouée ; la création, elle, n'est jamais
- * rejouée, puisqu'un second essai créerait un doublon.
+ * abandonne l'envoi, quelle que soit l'étape en cours. `suivi` rapporte
+ * l'attente de la session (voir `synoGetSid`). Une création expirée n'est
+ * jamais rejouée, puisqu'un second essai créerait un doublon.
  */
 async function synoCreateTask(
     settings,
     url,
     destination = "",
     signal = null,
-    onRetry = null
+    suivi = null
 ) {
     return synoWithSession(
         settings,
@@ -619,7 +626,11 @@ async function synoCreateTask(
                 settings,
                 "DownloadStation/task.cgi",
                 params,
-                { signal, timeout: SYNO_CREATE_TIMEOUT_MS }
+                {
+                    signal,
+                    timeout: synoWaitMs(settings, "createTimeout"),
+                    creating: true,
+                }
             );
             if (json.success) {
                 return;
@@ -634,7 +645,7 @@ async function synoCreateTask(
             throw new SynoError(describeError(code, ERRORS_TASK), code);
         },
         signal,
-        onRetry
+        suivi
     );
 }
 
@@ -659,7 +670,8 @@ async function synoCreateTaskV2(settings, sid, url, destination, signal) {
 
     const json = await synoRequest(settings, "entry.cgi", params, {
         signal,
-        timeout: SYNO_CREATE_TIMEOUT_MS,
+        timeout: synoWaitMs(settings, "createTimeout"),
+        creating: true,
     });
     if (!json.success) {
         const code = json.error && json.error.code;
@@ -668,25 +680,30 @@ async function synoCreateTaskV2(settings, sid, url, destination, signal) {
 }
 
 /** Version de Download Station (`version_string`). */
-async function synoGetInfo(settings) {
-    return synoWithSession(settings, async (sid) => {
-        const json = await synoRequest(
-            settings,
-            "DownloadStation/info.cgi",
-            {
-                api: "SYNO.DownloadStation.Info",
-                version: "1",
-                method: "getinfo",
-                _sid: sid,
-            },
-            { method: "GET" }
-        );
-        if (!json.success) {
-            const code = json.error && json.error.code;
-            throw new SynoError(describeError(code, ERRORS_TASK), code);
-        }
-        return json.data;
-    });
+async function synoGetInfo(settings, suivi = null) {
+    return synoWithSession(
+        settings,
+        async (sid) => {
+            const json = await synoRequest(
+                settings,
+                "DownloadStation/info.cgi",
+                {
+                    api: "SYNO.DownloadStation.Info",
+                    version: "1",
+                    method: "getinfo",
+                    _sid: sid,
+                },
+                { method: "GET" }
+            );
+            if (!json.success) {
+                const code = json.error && json.error.code;
+                throw new SynoError(describeError(code, ERRORS_TASK), code);
+            }
+            return json.data;
+        },
+        null,
+        suivi
+    );
 }
 
 /** Configuration de Download Station (dont `default_destination`). */
@@ -712,27 +729,32 @@ async function synoGetConfig(settings) {
 }
 
 /** Liste des dossiers partagés, sans slash initial. Nécessite File Station. */
-async function synoListShares(settings) {
-    return synoWithSession(settings, async (sid) => {
-        const json = await synoRequest(
-            settings,
-            "entry.cgi",
-            {
-                api: "SYNO.FileStation.List",
-                version: "2",
-                method: "list_share",
-                _sid: sid,
-            },
-            { method: "GET" }
-        );
-        if (!json.success) {
-            const code = json.error && json.error.code;
-            throw new SynoError(describeError(code, ERRORS_COMMON), code);
-        }
-        return (json.data.shares || []).map((share) =>
-            share.path.replace(/^\//, "")
-        );
-    });
+async function synoListShares(settings, suivi = null) {
+    return synoWithSession(
+        settings,
+        async (sid) => {
+            const json = await synoRequest(
+                settings,
+                "entry.cgi",
+                {
+                    api: "SYNO.FileStation.List",
+                    version: "2",
+                    method: "list_share",
+                    _sid: sid,
+                },
+                { method: "GET" }
+            );
+            if (!json.success) {
+                const code = json.error && json.error.code;
+                throw new SynoError(describeError(code, ERRORS_COMMON), code);
+            }
+            return (json.data.shares || []).map((share) =>
+                share.path.replace(/^\//, "")
+            );
+        },
+        null,
+        suivi
+    );
 }
 
 /* ------------------------------------------------------------------ */
@@ -912,7 +934,7 @@ async function synoLogAdd(entry) {
             code: entry.code === undefined ? null : entry.code,
             message: entry.message || "",
             logins: entry.logins || 0,
-            retries: entry.retries || 0,
+            loginMs: Math.round(entry.loginMs || 0),
         });
         await browser.storage.local.set({
             log: entries.slice(-SYNO_LOG_MAX),
@@ -944,7 +966,7 @@ function synoLogAsText(entries, settings) {
         const code = e.code === null ? "-" : `DSM ${e.code}`;
         lignes.push(
             `${quand}  ${issue}  ${String(e.ms).padStart(6)} ms  ${code}` +
-                `  connexions:${e.logins}  reprises:${e.retries || 0}` +
+                `  connexions:${e.logins}  attente:${e.loginMs || 0} ms` +
                 `  → ${e.destination || "(défaut)"}`
         );
         lignes.push(`    ${e.url}`);

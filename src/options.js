@@ -17,6 +17,8 @@ const fields = {
     otp: document.getElementById("otp"),
     destinations: document.getElementById("destinations"),
     feedback: document.getElementById("feedback"),
+    loginTimeout: document.getElementById("login-timeout"),
+    createTimeout: document.getElementById("create-timeout"),
 };
 
 const statusBox = document.getElementById("status");
@@ -59,6 +61,10 @@ function readForm() {
         fields.host.value = address.host;
         fields.port.value = address.port;
     }
+    // Le champ montre la valeur retenue, pas celle que l'on a dépassée.
+    for (const name of ["loginTimeout", "createTimeout"]) {
+        fields[name].value = synoWaitSeconds(name, fields[name].value);
+    }
     return {
         protocol: fields.protocol.value,
         host: address.host,
@@ -67,6 +73,8 @@ function readForm() {
         password: fields.password.value,
         destinations: parseDestinations(fields.destinations.value),
         feedback: fields.feedback.value,
+        loginTimeout: Number(fields.loginTimeout.value),
+        createTimeout: Number(fields.createTimeout.value),
     };
 }
 
@@ -79,6 +87,8 @@ async function restore() {
     fields.password.value = settings.password;
     fields.destinations.value = settings.destinations.join("\n");
     fields.feedback.value = settings.feedback;
+    fields.loginTimeout.value = settings.loginTimeout;
+    fields.createTimeout.value = settings.createTimeout;
     deviceState.textContent = settings.deviceId
         ? "Un jeton d'appareil est enregistré : le code 2FA n'est plus demandé."
         : "";
@@ -121,6 +131,7 @@ async function persist() {
 
     const otp = fields.otp.value.trim();
     if (otp) {
+        setStatus("Connexion au NAS…");
         try {
             const { deviceId } = await synoLogin(settings, otp);
             await browser.storage.local.set({ deviceId });
@@ -149,6 +160,12 @@ async function onSave() {
     }
 }
 
+/** Un NAS occupé peut garder la connexion en attente : le dire. */
+const suiviConnexion = {
+    onSlow: () =>
+        setStatus("Le NAS tarde à ouvrir la session, encore un peu de patience…"),
+};
+
 async function onTest() {
     setStatus("");
     const settings = await persist();
@@ -161,7 +178,7 @@ async function onTest() {
         await synoResetSession();
         // Séquentiel : deux connexions simultanées sur la même session DSM
         // invalideraient l'une l'autre (erreur 107).
-        const info = await synoGetInfo(settings);
+        const info = await synoGetInfo(settings, suiviConnexion);
         const config = await synoGetConfig(settings);
         setStatus(
             `Connecté. Download Station ${info.version_string || info.version}\n` +
@@ -183,7 +200,7 @@ async function onLoadShares() {
 
     sharesBox.textContent = "";
     try {
-        const shares = await synoListShares(settings);
+        const shares = await synoListShares(settings, suiviConnexion);
         if (shares.length === 0) {
             setStatus("Aucun dossier partagé visible par ce compte.", "ko");
             return;
@@ -220,7 +237,7 @@ const COLONNES = [
     "Durée",
     "Code",
     "Conn.",
-    "Repr.",
+    "Attente",
     "Destination",
     "Lien",
 ];
@@ -278,7 +295,7 @@ async function renderLog() {
         cellule(ligne, `${e.ms} ms`, "num");
         cellule(ligne, e.code === null ? "" : String(e.code), "num");
         cellule(ligne, e.logins ? String(e.logins) : "", "num");
-        cellule(ligne, e.retries ? String(e.retries) : "", "num");
+        cellule(ligne, e.loginMs ? `${e.loginMs} ms` : "", "num");
         cellule(ligne, e.destination || "(défaut)");
         const lien = cellule(ligne, e.url, "link");
         if (e.message) {

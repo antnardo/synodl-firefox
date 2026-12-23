@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 const root = `${import.meta.dirname}/../src`;
 const syno = readFileSync(`${root}/syno.js`, "utf8")
     .replace("const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 150;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 300;")
-    .replace("const SYNO_CREATE_TIMEOUT_MS = 120000;", "const SYNO_CREATE_TIMEOUT_MS = 400;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.45,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;")
+    .replace("createTimeout: 120,", "createTimeout: 0.4,");
 const background = readFileSync(`${root}/background.js`, "utf8");
 
 const keepAlive = setInterval(() => {}, 1000);

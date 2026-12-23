@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 const root = `${import.meta.dirname}/../src`;
 const syno = readFileSync(`${root}/syno.js`, "utf8").replace(
     "const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 200;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 400;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.6,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;");
 const background = readFileSync(`${root}/background.js`, "utf8");
 
 const keepAlive = setInterval(() => {}, 1000);
@@ -56,9 +57,9 @@ state.fetchImpl = hanging;
 let t0 = Date.now();
 r = await ctx.sendUrls(["http://x/1", "http://x/2", "http://x/3"], "", 42);
 const dt = Date.now() - t0;
-assert.ok(dt < 1100, `deux essais pour 3 liens, pas six, mis ${dt} ms`);
+assert.ok(dt < 1100, `une seule attente pour 3 liens, pas trois, mis ${dt} ms`);
 assert.match(r[1].message, /abandonné/);
-// La bannière de reprise s'intercale : c'est la dernière qui compte.
+// L'avis de lenteur s'intercale : c'est la dernière qui compte.
 assert.equal(state.banners[state.banners.length - 1].state, "error");
 console.log(`B. renoncement après le premier échec de transport (${dt} ms)`);
 

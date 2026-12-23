@@ -6,8 +6,9 @@ const root = `${import.meta.dirname}/../src`;
 // Délais raccourcis en gardant leur rapport : API courte, création longue.
 const syno = readFileSync(`${root}/syno.js`, "utf8")
     .replace("const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 150;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 300;")
-    .replace("const SYNO_CREATE_TIMEOUT_MS = 120000;", "const SYNO_CREATE_TIMEOUT_MS = 900;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.45,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;")
+    .replace("createTimeout: 120,", "createTimeout: 0.9,");
 const background = readFileSync(`${root}/background.js`, "utf8");
 
 const keepAlive = setInterval(() => {}, 1000);
@@ -40,19 +41,19 @@ const bloque = (url, init) => new Promise((_, rej) => {
 });
 const reset = () => { state.settings = { ...base }; state.banners = []; state.notifications = []; ctx.synoDropSession(); store.log = []; };
 
-// 1. La connexion garde le délai court : un NAS muet est détecté vite.
+// 1. La connexion a son propre délai, et ne part qu'une fois.
 reset();
 state.fetchImpl = bloque;
 let t0 = Date.now();
 await assert.rejects(ctx.synoCreateTask(state.settings, "http://x/1"), (e) => {
-    assert.match(e.message, /Pas de réponse de nas\.local:5001 à la connexion, deux essais en 0.45 s/);
+    assert.match(e.message, /nas\.local:5001 n'a pas ouvert de session en 0\.45 s/);
     assert.ok(!/injoignable|allumé/.test(e.message), "plus d'affirmation sur l'état du NAS");
     assert.equal(e.transport, true, "un NAS muet fait renoncer à la série");
     return true;
 });
 let dt = Date.now() - t0;
-assert.ok(dt >= 440 && dt < 900, `150 ms puis 300 ms attendus, mis ${dt} ms`);
-console.log(`1. connexion muette : deux essais, échec en ${dt} ms, série abandonnée`);
+assert.ok(dt >= 440 && dt < 900, `450 ms attendus, mis ${dt} ms`);
+console.log(`1. connexion muette : échec en ${dt} ms, série abandonnée`);
 
 // 2. La création garde le délai long : DSM a le temps de résoudre le lien.
 reset();
@@ -101,7 +102,7 @@ state.fetchImpl = bloque;
 t0 = Date.now();
 const r5 = await ctx.sendUrls(["http://x/1", "http://x/2", "http://x/3"], "", 42);
 dt = Date.now() - t0;
-assert.ok(dt < 800, `un seul couple d.essais attendu, mis ${dt} ms`);
+assert.ok(dt < 800, `une seule attente, mis ${dt} ms`);
 assert.match(r5[1].message, /abandonné/);
 console.log(`5. NAS muet : renoncement conservé (${dt} ms pour 3 liens)`);
 

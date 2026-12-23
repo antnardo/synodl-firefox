@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 const root = `${import.meta.dirname}/../src`;
 const syno = readFileSync(`${root}/syno.js`, "utf8")
     .replace("const SYNO_TIMEOUT_MS = 15000;", "const SYNO_TIMEOUT_MS = 150;")
-    .replace("const SYNO_LOGIN_RETRY_TIMEOUT_MS = 30000;", "const SYNO_LOGIN_RETRY_TIMEOUT_MS = 300;")
-    .replace("const SYNO_CREATE_TIMEOUT_MS = 120000;", "const SYNO_CREATE_TIMEOUT_MS = 400;");
+    .replace("loginTimeout: 180,", "loginTimeout: 0.45,")
+    .replace("const SYNO_WAIT_MIN_S = 30;", "const SYNO_WAIT_MIN_S = 0;")
+    .replace("createTimeout: 120,", "createTimeout: 0.4,");
 const background = readFileSync(`${root}/background.js`, "utf8");
 
 const keepAlive = setInterval(() => {}, 1000);
@@ -59,52 +60,89 @@ const send = (urls, dest = "") => ctx.sendUrls(urls, dest, 7);
 let n = 0;
 const cas = async (nom, fn) => { reset(); await fn(); n += 1; console.log(`  ok  ${nom}`); };
 
-// 1. Connexion expirée puis réussie : l'envoi aboutit.
-await cas("expiration puis succès : l'envoi aboutit", async () => {
-    let logins = 0;
+// Comme le vrai DSM : les connexions s'accumulent sans réponse, puis sont
+// toutes validées au même instant, y compris celles qu'on a abandonnées.
+const fileDsm = (apres) => {
+    const file = { recues: 0 };
+    const ouverte = new Promise((r) => setTimeout(r, apres));
     state.fetchImpl = async (url, init) => {
-        if (estLogin(init)) {
-            logins += 1;
-            if (logins === 1) return hang(init);
-            return okJson({ sid: "S1" });
-        }
-        return okJson({ task_id: "t1" });
+        if (!estLogin(init)) return okJson({ task_id: "t1" });
+        file.recues += 1;
+        const sid = `S${file.recues}`;
+        return Promise.race([ouverte.then(() => okJson({ sid })), hang(init)]);
     };
+    return file;
+};
+const avisDeLenteur = () => state.banners.filter((b) => b.title.includes("tarde"));
+
+// 1. Connexion retenue puis validée : une seule demande, et l'envoi aboutit.
+await cas("connexion retenue par DSM : une seule demande, l'envoi aboutit", async () => {
+    const file = fileDsm(300);
     const r = await send(["https://example.org/a.iso"]);
     assert.equal(r[0].ok, true, "l'envoi doit aboutir");
-    assert.equal(logins, 2, "une seule reprise de connexion");
+    assert.equal(file.recues, 1, "la connexion n'est jamais relancée");
     const [entree] = store.log;
     assert.equal(entree.ok, true);
-    assert.equal(entree.retries, 1, "le journal retient la reprise");
     assert.equal(entree.logins, 1, "une connexion aboutie");
+    assert.ok(entree.loginMs >= 280 && entree.loginMs <= entree.ms, `attente notée : ${entree.loginMs} ms`);
     assert.deepEqual(store.pending, undefined, "aucun échec en attente");
-    const avis = state.banners.find((b) => b.title.includes("nouvelle tentative"));
-    assert.ok(avis, "la bannière prévient dès la première expiration");
+    const [avis, ...autres] = avisDeLenteur();
+    assert.ok(avis, "la bannière prévient que le NAS tarde");
+    assert.equal(autres.length, 0, "une seule fois");
     assert.equal(avis.state, "pending");
     assert.equal(avis.autoClose, 0);
 });
 
-// 2. Double expiration : message qui n'affirme rien.
-await cas("double expiration : le message n'affirme plus rien", async () => {
+// 1 bis. Une connexion rapide ne dérange personne.
+await cas("connexion rapide : aucun avis de lenteur", async () => {
+    fileDsm(20);
+    const r = await send(["https://example.org/a.iso"]);
+    assert.equal(r[0].ok, true);
+    await new Promise((res) => setTimeout(res, 200));
+    assert.equal(avisDeLenteur().length, 0, "aucune bannière de lenteur");
+
+    // La page de réglages n'a pas le garde-fou de la page de fond : un avis
+    // resté armé y remplacerait « Connecté » par « le NAS tarde ».
+    ctx.synoDropSession();
+    let avis = 0;
+    await ctx.synoGetInfo(base, { onSlow: () => { avis += 1; } });
+    await new Promise((res) => setTimeout(res, 200));
+    assert.equal(avis, 0, "l'avis est désarmé avec la connexion");
+});
+
+// 1 ter. Arrivé après l'avis, un second envoi est prévenu tout de suite.
+await cas("envoi arrivé en cours d'attente : prévenu aussi", async () => {
+    const file = fileDsm(350);
+    const a = send(["https://example.org/a.iso"]);
+    await new Promise((res) => setTimeout(res, 220));
+    const b = send(["https://example.org/b.iso"]);
+    const [ra, rb] = await Promise.all([a, b]);
+    assert.ok(ra[0].ok && rb[0].ok);
+    assert.equal(file.recues, 1, "la même connexion sert aux deux");
+    assert.equal(new Set(avisDeLenteur().map((x) => x.id)).size, 2, "les deux sont prévenus");
+});
+
+// 2. Silence jusqu'au bout : message qui n'affirme rien.
+await cas("connexion muette : le message n'affirme rien", async () => {
     state.fetchImpl = async (url, init) => hang(init);
     const r = await send(["https://example.org/a.iso", "https://example.org/b.iso"]);
     assert.equal(r[0].ok, false);
     const m = r[0].message;
-    assert.ok(m.includes("deux essais"), `message: ${m}`);
+    assert.ok(m.includes("pas ouvert de session"), `message: ${m}`);
     assert.ok(m.includes("trop occupé"), "il doit citer le NAS occupé");
     assert.ok(!m.includes("Vérifiez qu'il est allumé"), "plus d'affirmation");
     assert.ok(!m.includes("injoignable"), "plus d'affirmation");
-    assert.equal(store.log[0].retries, 1);
+    assert.ok(store.log[0].loginMs >= 430, `attente notée même en échec : ${store.log[0].loginMs} ms`);
     assert.ok(r[1].message.includes("abandonné"), "la série s'arrête : " + r[1].message);
     assert.equal(store.pending.length, 2, "les deux liens restent à portée de clic");
     assert.equal(badge.text, "2");
 });
 
-// 3. Annulation pendant le second essai : immédiate.
-await cas("annulation pendant le second essai", async () => {
+// 3. Annulation pendant l'attente : immédiate.
+await cas("annulation pendant l'attente", async () => {
     state.fetchImpl = async (url, init) => hang(init);
     state.onBanner = (args) => {
-        if (String(args[2]).includes("nouvelle tentative")) {
+        if (String(args[2]).includes("tarde")) {
             ctx.__onMessage({ type: "cancel", id: args[0] });
         }
     };
@@ -112,7 +150,7 @@ await cas("annulation pendant le second essai", async () => {
     const r = await send(["https://example.org/a.iso"]);
     const dt = Date.now() - t0;
     assert.equal(r[0].message, "Envoi annulé.");
-    assert.ok(dt < 290, `doit couper sans attendre le second délai (${dt} ms)`);
+    assert.ok(dt < 290, `doit couper sans attendre la fin du délai (${dt} ms)`);
     assert.deepEqual(store.pending, undefined, "une annulation n'est pas un échec à retenter");
 });
 
@@ -141,7 +179,6 @@ await cas("mot de passe refusé : aucune reprise", async () => {
     const r = await send(["https://example.org/a.iso"]);
     assert.equal(r[0].ok, false);
     assert.equal(logins, 1, "un refus est définitif : pas de second essai");
-    assert.equal(store.log[0].retries, 0);
 });
 
 // 6. Création lente : jamais rejouée, et signalée comme peut-être créée.
